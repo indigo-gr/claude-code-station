@@ -75,9 +75,8 @@ const CHECK_NAMES = [
   "config_layout",
   "cache",
   "terminal",
-  "groups_dir",
 ];
-const STAGE2_CHECKS = ["sqlite", "config", "config_layout", "cache", "terminal", "groups_dir"];
+const STAGE2_CHECKS = ["sqlite", "config", "config_layout", "cache", "terminal"];
 
 // ---------------------------------------------------------------------------
 // Sandbox
@@ -316,7 +315,7 @@ interface Answer {
   running?: string;
   checks?: Check[];
   platform?: { os: string; arch: string };
-  settings?: { ui: string; update_check: string; update_check_off_by: string | null; language?: string };
+  settings?: { ui: string; update_check: string; update_check_off_by: string | null; language?: string; action_row?: string };
   repos?: Record<string, unknown>[];
   groups?: unknown[];
 }
@@ -330,7 +329,7 @@ function answer(res: Result, what: string): Answer {
   } catch {
     assert.fail(`${what}: stdout is not one JSON object: ${res.stdout}\n${res.stderr}`);
   }
-  assert.match(a.schema_version, /^1\.\d+\.\d+$/, what);
+  assert.match(a.schema_version, /^2\.\d+\.\d+$/, what);
   assert.equal(a.product_id, "ccs", what);
   assert.equal(typeof a.product_version, "string", what);
   assert.equal(typeof a.command, "string", what);
@@ -347,7 +346,6 @@ function answer(res: Result, what: string): Answer {
     assert.match(c.status, WORD, what);
     assert.match(c.code, WORD, what);
   }
-  for (const r of a.repos ?? []) assert.match(String(r.kind), WORD, what);
   for (const v of [a.installed, a.running, a.platform?.os, a.platform?.arch, a.settings?.ui, a.settings?.update_check]) {
     if (v !== undefined) assert.match(v, WORD, what);
   }
@@ -393,7 +391,7 @@ describe("ccs doctor: everything in place", () => {
       const { res, a } = doctor(box);
       assert.equal(res.code, 0, res.stderr);
       assert.deepEqual(codes(a), ["ccs.health:ok"]);
-      assert.equal(a.checks?.length, 11);
+      assert.equal(a.checks?.length, 10);
       for (const name of ["node", "tsx", "modules", "sqlite", "fzf", "claude", "config", "config_layout"]) {
         assert.equal(stateOf(a, name), "ok:ok", name);
       }
@@ -404,9 +402,8 @@ describe("ccs doctor: everything in place", () => {
         { repos: 1, disabled: 0, missing: 0, unknown: 0 },
       );
       assert.equal(stateOf(a, "terminal"), "skipped:not_set");
-      assert.equal(stateOf(a, "groups_dir"), "skipped:not_set");
       assert.match(a.written_at, /\.\d{3}Z$/, "the module answers with milliseconds");
-      assert.deepEqual(a.settings, { ui: "simple", update_check: "on", update_check_off_by: null, language: "en" });
+      assert.deepEqual(a.settings, { ui: "simple", update_check: "on", update_check_off_by: null, language: "en", action_row: "on" });
       assert.equal(res.stderr, "");
     } finally {
       await box.cleanup();
@@ -476,7 +473,7 @@ describe("ccs doctor: something it needs is missing", () => {
       assert.equal(res.code, 1, res.stdout + res.stderr);
       assert.equal(stateOf(a, "node"), "fail:node_missing");
       assert.deepEqual(codes(a), ["ccs.health:node_missing"]);
-      assert.equal(a.checks?.length, 11);
+      assert.equal(a.checks?.length, 10);
       assert.equal(stateOf(a, "modules"), "skipped:blocked");
       for (const name of STAGE2_CHECKS) assert.equal(stateOf(a, name), "skipped:blocked", name);
       assert.match(a.written_at, /:\d{2}Z$/, "bash answers to the second");
@@ -563,7 +560,7 @@ describe("ccs doctor: something it needs is missing", () => {
       assert.equal(res.code, 1, res.stdout + res.stderr);
       assert.equal(stateOf(a, "modules"), "fail:invalid_package_config");
       assert.deepEqual(codes(a), ["ccs.health:invalid_package_config"]);
-      assert.equal(a.checks?.length, 11);
+      assert.equal(a.checks?.length, 10);
       for (const name of STAGE2_CHECKS) assert.equal(stateOf(a, name), "skipped:blocked", name);
       assert.equal(stateOf(a, "node"), "ok:ok");
       assert.equal(stateOf(a, "fzf"), "ok:ok");
@@ -587,7 +584,7 @@ describe("ccs doctor: it could not tell", () => {
         assert.equal(res.code, 3, res.stdout + res.stderr);
         assert.equal(stateOf(a, "modules"), `unknown:${word}`);
         assert.deepEqual(codes(a), [`ccs.health:${word}`]);
-        assert.equal(a.checks?.length, 11);
+        assert.equal(a.checks?.length, 10);
         for (const check of STAGE2_CHECKS) assert.equal(stateOf(a, check), "skipped:blocked", check);
         assert.deepEqual(await leftInTmp(box), [], "nothing of ccs's stays in TMPDIR");
         const still = spawnSync("ps", ["-ax", "-o", "command"], { encoding: "utf-8" }).stdout ?? "";
@@ -748,7 +745,7 @@ describe("ccs doctor: arguments and Ctrl-C", () => {
 // ccs list --json
 // ---------------------------------------------------------------------------
 
-// A header with two children (one the lead), a disabled header with a child,
+// A folder with two projects inside it, a disabled one with a child inside,
 // a folder that is gone, a plain entry, and one without a path.
 const SAMPLE = `version: 1
 defaults:
@@ -756,11 +753,9 @@ defaults:
 repos:
   - name: studio
     path: ~/studio
-    launch: false
     label: Studio
   - name: studio-hq
     path: ~/studio/hq
-    lead: true
   - name: studio-web
     path: ~/studio/web
     command: "npm run dev-zeta"
@@ -770,7 +765,6 @@ repos:
       tool_id: zz-custom-9
   - name: old-group
     path: ~/old
-    launch: false
     disabled: true
   - name: old-child
     path: ~/old/child
@@ -786,7 +780,7 @@ repos:
 const SAMPLE_DIRS = ["studio/hq", "studio/web", "old/child", "solo"];
 
 describe("ccs list --json", () => {
-  test("the entries in repos.yml order, with kind, parent and exists, and nothing that was not asked for", async () => {
+  test("the entries in repos.yml order, with parent and exists, and nothing that was not asked for", async () => {
     const box = await makeBox();
     try {
       await config(box, SAMPLE, SAMPLE_DIRS);
@@ -794,17 +788,17 @@ describe("ccs list --json", () => {
       assert.equal(res.code, 0, res.stderr);
       assert.deepEqual(codes(a), ["ccs.cli:ok"]);
       assert.deepEqual(
-        a.repos?.map((r) => [r.name, r.kind, r.parent, r.exists, r.disabled, r.lead, r.launch]),
+        a.repos?.map((r) => [r.name, r.parent, r.exists, r.disabled]),
         [
-          ["studio", "group", null, true, false, false, false],
-          ["studio-hq", "repo", "studio", true, false, true, true],
-          ["studio-web", "repo", "studio", true, false, false, true],
-          ["old-group", "group", null, true, true, false, false],
-          // A disabled header is not a parent.
-          ["old-child", "repo", null, true, false, false, true],
-          ["gone", "repo", null, false, false, false, true],
-          ["solo", "repo", null, true, false, false, true],
-          ["pathless", "repo", null, false, false, false, true],
+          ["studio", null, true, false],
+          ["studio-hq", "studio", true, false],
+          ["studio-web", "studio", true, false],
+          ["old-group", null, true, true],
+          // A disabled entry is not a parent.
+          ["old-child", null, true, false],
+          ["gone", null, false, false],
+          ["solo", null, true, false],
+          ["pathless", null, false, false],
         ],
       );
       const solo = a.repos?.find((r) => r.name === "solo");
@@ -816,11 +810,38 @@ describe("ccs list --json", () => {
       for (const r of a.repos ?? []) {
         for (const key of ["path", "command", "cwd", "custom", "scan"]) assert.ok(!(key in r), `${String(r.name)} has no ${key}`);
       }
-      assert.deepEqual(a.groups, []);
+      for (const key of ["kind", "launch", "lead"]) {
+        assert.ok(!(key in (a.repos?.[0] ?? {})), `the group keys are gone: ${key}`);
+      }
+      assert.equal(a.groups, undefined, "groups[] is gone");
       const said = res.stdout + res.stderr;
       for (const secret of [box.home, "wrap-zeta", "dev-zeta", "zz-custom-9"]) {
         assert.ok(!said.includes(secret), `${secret} is not in the output`);
       }
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("pin: the answer says which entries are pinned, in the file's order, and pins no parent", async () => {
+    const box = await makeBox();
+    try {
+      // The pinned entry's name sorts last, and its folder holds another
+      // entry: neither changes where it is answered or whose parent it is.
+      await config(
+        box,
+        "version: 1\nrepos:\n" +
+        "  - name: zz-global\n    path: ~/studio\n    pin: true\n" +
+        "  - name: studio-web\n    path: ~/studio/web\n" +
+        "  - name: solo\n    path: ~/solo\n",
+        ["studio/web", "solo"],
+      );
+      const { res, a } = list(box, ["--json"]);
+      assert.equal(res.code, 0, res.stderr);
+      assert.deepEqual(
+        a.repos?.map((r) => [r.name, r.pin, r.parent]),
+        [["zz-global", true, null], ["studio-web", false, null], ["solo", false, null]],
+      );
     } finally {
       await box.cleanup();
     }

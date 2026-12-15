@@ -18,7 +18,6 @@ import { open, readdir, realpath, stat } from "node:fs/promises";
 import { closeSync, existsSync, openSync, statSync, unlinkSync, writeSync, } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, getPaths } from "./ccs-config.js";
-import { groupsToMeta, readLogicalGroups } from "./ccs-groups.js";
 import { openDb, upsertRepo, getAllRepos, deleteReposNotIn, setMeta, } from "./ccs-db.js";
 import { maskSecrets } from "./ccs-secrets.js";
 import { stripControlChars } from "./ccs-sanitize.js";
@@ -97,7 +96,7 @@ function makeLimiter(limit) {
 // ---------------------------------------------------------------------------
 function syncReposToDb(db, entries) {
     const tx = db.transaction(() => {
-        for (const r of entries) {
+        entries.forEach((r, i) => {
             upsertRepo(db, {
                 name: r.name,
                 path: r.path,
@@ -108,13 +107,14 @@ function syncReposToDb(db, entries) {
                 icon: r.icon,
                 disabled: r.disabled ? 1 : 0,
                 scan_enabled: r.scan ? 1 : 0,
-                launch: r.launch ? 1 : 0,
                 label: r.label,
-                lead: r.lead ? 1 : 0,
+                // 0 = not pinned; otherwise where the entry comes in repos.yml, which
+                // is the order the list puts the pinned rows in (ccs-db RepoRow).
+                pin: r.pin ? i + 1 : 0,
                 custom_json: JSON.stringify(r.custom),
                 config_hash: r.configHash,
             });
-        }
+        });
         deleteReposNotIn(db, entries.map((e) => e.name));
     });
     tx();
@@ -227,6 +227,81 @@ async function getClaudeRoomLatest(roomDir) {
         mtime: new Date(latest.mtimeMs).toISOString(),
     };
 }
+/**
+ * The git values of one repository, from its top folder: status (branch and
+ * changed files), the last commit and the line counts, run side by side.
+ */
+async function readGitInfo(top) {
+    const info = {
+        branch: null,
+        last_commit_hash: null,
+        last_commit_subject: null,
+        last_commit_at: null,
+        uncommitted_files: 0,
+        uncommitted_insertions: 0,
+        uncommitted_deletions: 0,
+    };
+    const [status, log, shortstat] = await Promise.all([
+        // v2 with --branch: the branch line and one line per changed path — the
+        // lines `status --porcelain` gives, and `branch --show-current`'s name
+        // ("(detached)" there is no branch, as an empty answer was).
+        runGit(top, ["status", "--porcelain=v2", "--branch", "--no-ahead-behind"]),
+        // NUL separators (%x00), not tabs: a commit subject can legally contain
+        // a literal TAB, which would shift the split and persist subject
+        // fragments into last_commit_at (review C-1). Git forbids NUL in commit
+        // messages, so the field boundaries are unambiguous.
+        runGit(top, ["log", "-1", "--format=%H%x00%s%x00%cI"]),
+        // shortstat needs HEAD; may fail on "no commits yet" -> leave zeros
+        runGit(top, ["diff", "--shortstat", "HEAD"]),
+    ]);
+    if (status) {
+        let files = 0;
+        for (const l of status.stdout.split("\n")) {
+            if (l.length === 0)
+                continue;
+            if (l.startsWith("# branch.head ")) {
+                const head = l.slice("# branch.head ".length).trim();
+                // Branch names land in fzf badges (--ansi) — strip control chars so a
+                // hostile branch name cannot smuggle terminal escapes (audit NEW-1).
+                if (head && head !== "(detached)")
+                    info.branch = stripControlChars(head) || null;
+                continue;
+            }
+            if (l.startsWith("#"))
+                continue;
+            files++;
+        }
+        info.uncommitted_files = files;
+    }
+    if (log && log.stdout.trim()) {
+        const [hash, subject, at] = log.stdout.trim().split("\0");
+        info.last_commit_hash = hash ?? null;
+        // Mask before persisting: a developer could accidentally commit a
+        // secret in a commit message subject, and we must not replicate it
+        // into state.db (even though the file is mode 0600). Control chars
+        // are stripped because the subject is rendered in the preview pane.
+        info.last_commit_subject = subject ? stripControlChars(maskSecrets(subject)) : null;
+        info.last_commit_at = at ?? null;
+    }
+    if (shortstat && shortstat.stdout.trim()) {
+        const text = shortstat.stdout;
+        const ins = /(\d+) insertion/.exec(text);
+        const del = /(\d+) deletion/.exec(text);
+        // \d+ guarantees a numeric capture today; Number.isFinite guards the
+        // DB write in case the regex is ever loosened (audit logic L-1).
+        if (ins) {
+            const n = parseInt(ins[1], 10);
+            if (Number.isFinite(n))
+                info.uncommitted_insertions = n;
+        }
+        if (del) {
+            const n = parseInt(del[1], 10);
+            if (Number.isFinite(n))
+                info.uncommitted_deletions = n;
+        }
+    }
+    return info;
+}
 async function scanOneRepo(db, repo, opts) {
     const start = Date.now();
     const stats = {
@@ -256,68 +331,33 @@ async function scanOneRepo(db, repo, opts) {
             throw new Error(`path not found: ${repo.path}`);
         }
         // --- Git data (all best-effort) ---
-        const isGit = await runGit(repo.path, [
+        // One rev-parse per entry; the rest once per git repository (several
+        // entries — a group's member folders — often sit in one), shared
+        // through gitByTop. Run in the top folder: status, diff and log answer
+        // for the whole repository from any folder in it, so the values are the
+        // same as when each entry ran them itself.
+        const top = await runGit(repo.path, [
             "rev-parse",
             "--is-inside-work-tree",
+            "--show-toplevel",
         ]);
-        if (isGit && isGit.stdout.trim() === "true") {
+        const topLines = top ? top.stdout.split("\n") : [];
+        if (topLines[0]?.trim() === "true" && topLines[1]) {
             stats.is_git = 1;
-            const branch = await runGit(repo.path, ["branch", "--show-current"]);
-            // Branch names land in fzf badges (--ansi) — strip control chars so a
-            // hostile branch name cannot smuggle terminal escapes (audit NEW-1).
-            if (branch)
-                stats.branch = stripControlChars(branch.stdout.trim()) || null;
-            // NUL separators (%x00), not tabs: a commit subject can legally contain
-            // a literal TAB, which would shift the split and persist subject
-            // fragments into last_commit_at (review C-1). Git forbids NUL in commit
-            // messages, so the field boundaries are unambiguous.
-            const log = await runGit(repo.path, [
-                "log",
-                "-1",
-                "--format=%H%x00%s%x00%cI",
-            ]);
-            if (log && log.stdout.trim()) {
-                const [hash, subject, at] = log.stdout.trim().split("\0");
-                stats.last_commit_hash = hash ?? null;
-                // Mask before persisting: a developer could accidentally commit a
-                // secret in a commit message subject, and we must not replicate it
-                // into state.db (even though the file is mode 0600). Control chars
-                // are stripped because the subject is rendered in the preview pane.
-                stats.last_commit_subject = subject
-                    ? stripControlChars(maskSecrets(subject))
-                    : null;
-                stats.last_commit_at = at ?? null;
+            const topDir = topLines[1];
+            let info = opts.gitByTop.get(topDir);
+            if (!info) {
+                info = readGitInfo(topDir);
+                opts.gitByTop.set(topDir, info);
             }
-            const status = await runGit(repo.path, ["status", "--porcelain"]);
-            if (status) {
-                const lines = status.stdout
-                    .split("\n")
-                    .filter((l) => l.length > 0);
-                stats.uncommitted_files = lines.length;
-            }
-            // shortstat needs HEAD; may fail on "no commits yet" -> leave zeros
-            const shortstat = await runGit(repo.path, [
-                "diff",
-                "--shortstat",
-                "HEAD",
-            ]);
-            if (shortstat && shortstat.stdout.trim()) {
-                const text = shortstat.stdout;
-                const ins = /(\d+) insertion/.exec(text);
-                const del = /(\d+) deletion/.exec(text);
-                // \d+ guarantees a numeric capture today; Number.isFinite guards the
-                // DB write in case the regex is ever loosened (audit logic L-1).
-                if (ins) {
-                    const n = parseInt(ins[1], 10);
-                    if (Number.isFinite(n))
-                        stats.uncommitted_insertions = n;
-                }
-                if (del) {
-                    const n = parseInt(del[1], 10);
-                    if (Number.isFinite(n))
-                        stats.uncommitted_deletions = n;
-                }
-            }
+            const g = await info;
+            stats.branch = g.branch;
+            stats.last_commit_hash = g.last_commit_hash;
+            stats.last_commit_subject = g.last_commit_subject;
+            stats.last_commit_at = g.last_commit_at;
+            stats.uncommitted_files = g.uncommitted_files;
+            stats.uncommitted_insertions = g.uncommitted_insertions;
+            stats.uncommitted_deletions = g.uncommitted_deletions;
         }
         // --- Workspace dirs ---
         const handoff = await listDirPreview(join(repo.path, "handoff"), repo.path);
@@ -418,10 +458,7 @@ async function scanOneRepo(db, repo, opts) {
     tx();
 }
 async function scanAllRepos(db, opts) {
-    // Group headers (`launch: false`) are skipped too: their list row carries
-    // no badges and their preview shows only the group, so git/workspace stats
-    // for the header's own path would never be displayed.
-    const allRepos = getAllRepos(db).filter((r) => r.disabled === 0 && r.scan_enabled === 1 && r.launch === 1);
+    const allRepos = getAllRepos(db).filter((r) => r.disabled === 0 && r.scan_enabled === 1);
     // TTL check: read existing scanned_at per repo
     const ttlMs = opts.ttlSeconds * 1000;
     const nowMs = Date.now();
@@ -436,9 +473,18 @@ async function scanAllRepos(db, opts) {
                 skipSet.add(r.name);
         }
     }
-    const toScan = allRepos.filter((r) => !skipSet.has(r.name));
+    // The slowest last time first, so one slow repository does not start
+    // last and keep the whole scan waiting (repo_stats.scan_duration_ms).
+    const lastMs = new Map();
+    for (const r of db.prepare(`SELECT name, scan_duration_ms FROM repo_stats`).all()) {
+        lastMs.set(r.name, r.scan_duration_ms ?? 0);
+    }
+    const toScan = allRepos
+        .filter((r) => !skipSet.has(r.name))
+        .sort((a, b) => (lastMs.get(b.name) ?? 0) - (lastMs.get(a.name) ?? 0));
     const limit = makeLimiter(opts.parallelism);
-    const results = await Promise.allSettled(toScan.map((r) => limit(() => scanOneRepo(db, r, { preserveSessionAgg: opts.preserveSessionAgg }))));
+    const gitByTop = new Map();
+    const results = await Promise.allSettled(toScan.map((r) => limit(() => scanOneRepo(db, r, { preserveSessionAgg: opts.preserveSessionAgg, gitByTop }))));
     let errored = 0;
     for (const res of results) {
         if (res.status === "rejected") {
@@ -543,13 +589,10 @@ export async function scan(opts = {}) {
         // (bin/ccs reads it back through `ccs-list --print-settings` when no scan
         // ran this launch).
         setMeta(handle.db, "defaults_update_check", config.settings.updateCheck ? "on" : "off");
-        // defaults.groups_dir: the logical groups, matched to repos.yml by path,
-        // for the list to read (an empty list when the setting is off, so
-        // removing it clears the headers).
-        const groups = config.settings.groupsDir
-            ? readLogicalGroups(config.settings.groupsDir, config.repos).groups
-            : [];
-        setMeta(handle.db, "logical_groups", groupsToMeta(groups));
+        // repos.yml `defaults.hide_sessions_under`, for the list (which never
+        // parses repos.yml itself, to stay fast): a change takes effect from the
+        // next launch, like defaults_update_check.
+        setMeta(handle.db, "defaults_hide_sessions_under", JSON.stringify(config.settings.hideSessionsUnder));
         // Order matters (audit C-1): scanOneRepo aggregates session counts FROM
         // the sessions table, so sessions must be refreshed first — otherwise
         // repo_stats lags one full scan behind (all repos showed "💤 未使用" on a

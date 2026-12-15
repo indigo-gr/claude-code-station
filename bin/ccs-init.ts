@@ -284,7 +284,16 @@ async function cliAppend(): Promise<number> {
       process.stderr.write(`${t("init_skip_malformed", { line: jsonForTerminal(line) })}\n`);
       continue;
     }
-    candidates.push({ name: line.slice(0, tab), path: line.slice(tab + 1) });
+    const name = line.slice(0, tab);
+    const path = line.slice(tab + 1);
+    // discover no longer offers such a line, but append takes whatever is on
+    // stdin: hold it to the bar ccs repo add holds a name to (invalid_value),
+    // on the name and the path both. One line is skipped, the rest go in.
+    if (hasControlChars(name) || hasControlChars(path)) {
+      process.stderr.write(`${t("init_skip_control_line", { line: jsonForTerminal(line) })}\n`);
+      continue;
+    }
+    candidates.push({ name, path });
   }
   if (candidates.length === 0) {
     process.stderr.write(`${t("init_nothing_selected")}\n`);

@@ -1,5 +1,5 @@
 /**
- * Names and group ids that carry characters a terminal acts on: DEL, C1
+ * Names that carry characters a terminal acts on: DEL, C1
  * (U+0080-U+009F) and the marks that reorder displayed text (U+061C,
  * U+200E-U+200F, U+202A-U+202E, U+2066-U+2069).
  *
@@ -7,9 +7,9 @@
  *  - ccs never writes such a name: `repo add` refuses it like a label or a
  *    description (invalid_value), and `ccs init --auto-discover` does not
  *    suggest such a folder. C0 stays unsafe_characters. A ZWJ emoji is fine;
- *  - a name or a group id written by hand is still read, and stays the key as
+ *  - a name written by hand is still read, and stays the key as
  *    written (the hidden key column, `--repo`, the `list --json` value);
- *  - what is drawn (the shown columns of the list, the preview, a group
+ *  - what is drawn (the shown columns of the list, the preview, a
  *    header without a label) never carries those characters;
  *  - JSON on stdout writes them (and U+2028-U+2029) as \uXXXX: the parsed
  *    value is the same, the raw bytes on a terminal are not there.
@@ -316,39 +316,6 @@ describe("a name written by hand", () => {
           assert.ok(res.stdout.includes(title), `${what} ${lang}: the title ${JSON.stringify(title)}: ${JSON.stringify(res.stdout.slice(0, 300))}`);
         }
       }
-    } finally {
-      await box.cleanup();
-    }
-  });
-});
-
-describe("a group id without a label", () => {
-  test("list --json keeps the id as written; the label is the id cleaned (or ?); nothing raw on stdout or in the shown columns", async () => {
-    const box = await makeBox();
-    try {
-      await dirs(box, "w/web", "w/api", "defs");
-      await writeFile(
-        box.reposYml,
-        "version: 1\ndefaults:\n  groups_dir: ~/defs\nrepos:\n  - name: web\n    path: ~/w/web\n  - name: api\n    path: ~/w/api\n",
-      );
-      const ids = [`a${RLO}b`, `a${C1}b`, RLO];
-      for (const [i, id] of ids.entries()) {
-        await writeFile(
-          join(box.home, "defs", `g${i}.json`),
-          JSON.stringify({ version: 1, id, kind: "logical", members: [{ path: "~/w/web" }] }),
-        );
-      }
-      const res = run(box, ["list", "--json"]);
-      assert.equal(res.code, 0, res.stderr);
-      assert.doesNotMatch(res.stdout, RAW, "no raw control or reordering character on stdout");
-      const groups = json(res, "list --json").groups as { id: string; label: string }[];
-      assert.deepEqual(groups.map((g) => g.id), ids);
-      assert.deepEqual(groups.map((g) => g.label), ["a b", "a b", "?"]);
-      const all = await rows(box);
-      const headers = all.filter((r) => (r[3] ?? "").startsWith("group:@"));
-      assert.equal(headers.length, 3, JSON.stringify(all.map((r) => r[3])));
-      assert.deepEqual(headers.map((r) => r[3]), ids.map((id) => `group:@${id}`), "the keys stay as written");
-      for (const r of all) assert.doesNotMatch(r.slice(0, 3).join("\t"), RAW, `shown columns of ${JSON.stringify(r[3])}`);
     } finally {
       await box.cleanup();
     }

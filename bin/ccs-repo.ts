@@ -253,6 +253,7 @@ export const SETTABLE_DEFAULTS = {
   "defaults.language": [...LANGUAGE_SETTINGS] as unknown[],
   "defaults.terminal": [...TERMINAL_APPS] as unknown[],
   "defaults.update_check": [true, false] as unknown[],
+  "defaults.action_row": [true, false] as unknown[],
 } as const;
 
 export function configGet(args: readonly string[]): Outcome {
@@ -266,9 +267,15 @@ export function configGet(args: readonly string[]): Outcome {
   } catch (err) {
     return configFailure(err);
   }
-  const groupsDir: Record<string, unknown> = { set: Boolean(config?.settings.groupsDir) };
-  if (flags.booleans.has("--with-paths") && config?.settings.groupsDir) {
-    groupsDir.path = resolve(expandPath(config.settings.groupsDir));
+  // A path setting is a count, and its folders only with --with-paths (the
+  // same shape defaults.groups_dir had: paths are not printed by default).
+  const hideUnder = config?.settings.hideSessionsUnder ?? [];
+  const hideSessions: Record<string, unknown> = {
+    set: hideUnder.length > 0,
+    count: hideUnder.length,
+  };
+  if (flags.booleans.has("--with-paths") && hideUnder.length > 0) {
+    hideSessions.paths = [...hideUnder];
   }
   return okOutcome({
     settings: {
@@ -277,23 +284,29 @@ export function configGet(args: readonly string[]): Outcome {
       "defaults.language": config?.settings.language ?? "auto",
       "defaults.terminal": config?.settings.terminal ?? null,
       "defaults.update_check": config?.settings.updateCheck ?? true,
-      "defaults.groups_dir": groupsDir,
+      "defaults.action_row": config?.settings.actionRow ?? true,
+      "defaults.hide_sessions_under": hideSessions,
     },
     allowed: SETTABLE_DEFAULTS,
   });
 }
 
 /**
- * `config get` without --json: one `key = value` line each (for people). The
- * groups_dir path is drawn like every path on the screen (pathForDisplay);
- * `--json` keeps it as written.
+ * `config get` without --json: one `key = value` line each (for people). A
+ * path setting shows how many folders it names, and the folders themselves
+ * only with --with-paths, drawn like every path on the screen
+ * (pathForDisplay); `--json` keeps them as written.
  */
 export function configGetText(outcome: Outcome): string {
   const settings = (outcome.body?.settings ?? {}) as Record<string, unknown>;
   return Object.entries(settings)
     .map(([k, v]) => {
       if (v && typeof v === "object") {
-        const o = v as { set?: boolean; path?: string };
+        const o = v as { set?: boolean; path?: string; count?: number; paths?: string[] };
+        if (Array.isArray(o.paths)) return `${k} = ${o.paths.map(pathForDisplay).join("  ")}`;
+        if (typeof o.count === "number") {
+          return `${k} = ${o.count > 0 ? `(${o.count})` : "(not set)"}`;
+        }
         if (typeof o.path === "string") return `${k} = ${pathForDisplay(o.path)}`;
         return `${k} = ${o.set ? "(set)" : "(not set)"}`;
       }
@@ -311,10 +324,11 @@ type SetKey =
   | "defaults.language"
   | "defaults.terminal"
   | "defaults.update_check"
+  | "defaults.action_row"
   | "label"
   | "description";
 
-const DEFAULT_KEYS = new Set<SetKey>(["defaults.ui", "defaults.language", "defaults.terminal", "defaults.update_check"]);
+const DEFAULT_KEYS = new Set<SetKey>(["defaults.ui", "defaults.language", "defaults.terminal", "defaults.update_check", "defaults.action_row"]);
 const ENTRY_KEYS = new Set<SetKey>(["label", "description"]);
 
 /** The value to write for this key, or undefined to delete the key. Throws EditStop. */
@@ -333,6 +347,7 @@ function parseSetValue(key: SetKey, raw: string): unknown {
       if (!isTerminalApp(raw)) stop("invalid_value");
       return raw;
     case "defaults.update_check":
+    case "defaults.action_row":
       if (raw === "true") return true;
       if (raw === "false") return false;
       return stop("invalid_value");

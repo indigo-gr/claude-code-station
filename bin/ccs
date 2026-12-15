@@ -99,13 +99,16 @@ COPYRIGHT='Copyright © INDIGO GROUP LLC.'
 # is loaded first, so a key another table lacks reads in English.
 source "${SCRIPT_DIR}/ccs-i18n.sh"
 
-# defaults.language from repos.yml, read line by line (no Node at start): a
-# `language:` line one level under a top-level `defaults:`. Anything this does
-# not read (flow style, anchors) is left to the locale; the TS loader still
-# checks the file and warns about a value it does not know.
-config_language() {
-  local f="${XDG_CONFIG_HOME:-$HOME/.config}/ccs/repos.yml" line in=0
-  local re_key='^[[:space:]]+language:[[:space:]]*["'\'']?([A-Za-z]{1,16})["'\'']?[[:space:]]*(#.*)?$'
+# defaults.language and defaults.action_row from repos.yml, read line by line
+# in one pass (no Node at start): `language:` and `action_row:` lines one
+# level under a top-level `defaults:`, into CFG_LANGUAGE and CFG_ACTION_ROW.
+# Anything this does not read (flow style, anchors) is left to the next step
+# (the locale; the row stays shown); the TS loader still checks the file and
+# warns about or stops on a value it does not take.
+CFG_LANGUAGE="" CFG_ACTION_ROW="" CFG_UPDATE_CHECK=""
+config_defaults() {
+  local f="${XDG_CONFIG_HOME:-$HOME/.config}/ccs/repos.yml" line in=0 key val
+  local re_key='^[[:space:]]+(language|action_row|update_check):[[:space:]]*["'\'']?([A-Za-z]{1,16})["'\'']?[[:space:]]*(#.*)?$'
   [[ -f "$f" && -r "$f" ]] || return 0
   while IFS= read -r line || [[ -n "$line" ]]; do
     line=${line%$'\r'}
@@ -116,8 +119,25 @@ config_language() {
     fi
     (( in )) || continue
     if [[ "$line" =~ $re_key ]]; then
-      printf '%s' "${BASH_REMATCH[1]}"
-      return 0
+      key="${BASH_REMATCH[1]}" val="${BASH_REMATCH[2]}"
+      # YAML takes true / True / TRUE and false / False / FALSE alike.
+      case "$val" in
+        true|True|TRUE)    val=true ;;
+        false|False|FALSE) val=false ;;
+      esac
+      case "$key" in
+        language)   [[ -n "$CFG_LANGUAGE" ]] || CFG_LANGUAGE="$val" ;;
+        update_check)
+          [[ -n "$CFG_UPDATE_CHECK" ]] || CFG_UPDATE_CHECK="$val"
+          [[ "$line" =~ update_check:[[:space:]]*[A-Za-z] ]] || CFG_UPDATE_CHECK=quoted
+          ;;
+        # true / false only, unquoted, as the TS loader takes them (a quoted
+        # "false" is config_invalid there, so the row stays).
+        action_row)
+          [[ -n "$CFG_ACTION_ROW" ]] || CFG_ACTION_ROW="$val"
+          [[ "$line" =~ action_row:[[:space:]]*[A-Za-z] ]] || CFG_ACTION_ROW=quoted
+          ;;
+      esac
     fi
   done < "$f"
 }
@@ -142,15 +162,23 @@ unset __args __rest __a
 # here; the config loader warns about the file).
 CCS_LANG_ENV_BAD=""
 CCS_LANG_RESOLVED=""
+# CCS_LANG_SOURCE says who decided it (the Settings page; --lang= and CCS_LANG
+# lock the language key F3 and the Language words on the action row).
+CCS_LANG_SOURCE=""
 if (( ! CCS_LANG_FLAG_BAD )) && [[ -n "$CCS_LANG_FLAG" ]]; then
-  CCS_LANG_RESOLVED="$CCS_LANG_FLAG"
+  CCS_LANG_RESOLVED="$CCS_LANG_FLAG" CCS_LANG_SOURCE="--lang="
 fi
 if [[ -z "$CCS_LANG_RESOLVED" && -n "${CCS_LANG:-}" ]]; then
-  if is_lang "$CCS_LANG"; then CCS_LANG_RESOLVED="$CCS_LANG"; else CCS_LANG_ENV_BAD="$CCS_LANG"; fi
+  if is_lang "$CCS_LANG"; then
+    CCS_LANG_RESOLVED="$CCS_LANG" CCS_LANG_SOURCE="CCS_LANG"
+  else
+    CCS_LANG_ENV_BAD="$CCS_LANG"
+  fi
 fi
+config_defaults 2>/dev/null || true
 if [[ -z "$CCS_LANG_RESOLVED" ]]; then
-  __cfg=$(config_language 2>/dev/null) || __cfg=""
-  is_lang "$__cfg" && CCS_LANG_RESOLVED="$__cfg"
+  __cfg="$CFG_LANGUAGE"
+  is_lang "$__cfg" && CCS_LANG_RESOLVED="$__cfg" CCS_LANG_SOURCE="repos.yml"
   unset __cfg
 fi
 if [[ -z "$CCS_LANG_RESOLVED" ]]; then
@@ -165,6 +193,7 @@ if [[ -z "$CCS_LANG_RESOLVED" ]]; then
   unset __v
 fi
 [[ -n "$CCS_LANG_RESOLVED" ]] || CCS_LANG_RESOLVED=en
+[[ -n "$CCS_LANG_SOURCE" ]] || CCS_LANG_SOURCE=locale
 export CCS_LANG_RESOLVED
 ccs_lang_use "$CCS_LANG_RESOLVED"
 if [[ -n "$CCS_LANG_ENV_BAD" ]]; then
@@ -203,7 +232,7 @@ utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 # The outer object (machine-interface.md 1.3), for the cases where no .ts
 # module can answer. Words only, so printf is enough.
 machine_outer() { # machine_outer COMMAND STATUS
-  printf '"schema_version":"1.0.0","product_id":"ccs","product_version":%s,"command":"%s","written_at":"%s","status":"%s"' \
+  printf '"schema_version":"2.0.0","product_id":"ccs","product_version":%s,"command":"%s","written_at":"%s","status":"%s"' \
     "$(json_version "$VERSION")" "$1" "$(utc_now)" "$2"
 }
 machine_fail() { # machine_fail COMMAND JSON(0|1) STATUS EXIT CODE [DETAIL] [NOTE]
@@ -411,8 +440,8 @@ run_doctor() {
 doctor_answer_from_stage1() { # JSON NODE TSX MODULES FZF CLAUDE
   local json=$1
   shift
-  local names=(node tsx modules sqlite fzf claude config config_layout cache terminal groups_dir)
-  local values=("$1" "$2" "$3" "skipped:blocked" "$4" "$5" "skipped:blocked" "skipped:blocked" "skipped:blocked" "skipped:blocked" "skipped:blocked")
+  local names=(node tsx modules sqlite fzf claude config config_layout cache terminal)
+  local values=("$1" "$2" "$3" "skipped:blocked" "$4" "$5" "skipped:blocked" "skipped:blocked" "skipped:blocked" "skipped:blocked")
   local required=" node tsx modules sqlite fzf claude config "
   local i st code ver v checks="" fails="" unknowns="" rows=""
   for i in "${!names[@]}"; do
@@ -713,6 +742,12 @@ if [[ "${1:-}" == "init" ]]; then
 fi
 
 # ── Argument parsing ─────────────────────────────────────────────────────────
+# The arguments as given (--lang= already taken out), for the language switch
+# on the action row: ccs starts itself again with the same ones and the
+# query typed so far. CCS_RESTART_QUERY is read once and never passed on.
+RESTART_ARGS=("$@")
+RESTART_QUERY="${CCS_RESTART_QUERY:-}"
+unset CCS_RESTART_QUERY
 LIST_FLAGS=()
 PASS_ARGS=()
 DO_REFRESH=0
@@ -769,7 +804,88 @@ SCAN_ERR_FILE="" LIST_ERR_FILE=""
 trap 'rm -f ${SCAN_ERR_FILE:+"$SCAN_ERR_FILE"} ${LIST_ERR_FILE:+"$LIST_ERR_FILE"}' EXIT
 SCAN_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/ccs-scan-err.XXXXXX")
 LIST_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/ccs-list-err.XXXXXX")
-if (( DO_REFRESH || ! NO_SCAN )); then
+# The list first: with a cache from an earlier scan, the list opens on it
+# at once and the scan runs behind it; fzf reloads the list when the scan is
+# done (BG_BINDS below). The scan is started here, not by fzf, so a pick
+# made before it ends does not kill it half way (its lock would stay). The
+# first run (no cache yet) and --refresh scan first, as before.
+STATE_DB="${XDG_CACHE_HOME:-$HOME/.cache}/ccs/state.db"
+BG_SCAN=0 BG_SCAN_RC_FILE="" BG_SOCK_DIR="" BG_SOCK="" BG_FAILED_LABEL=""
+# The key the reload is bound to while a scan runs behind the list, pressed
+# from outside through the socket (BG_BINDS below). The server fzf starts for
+# --listen takes no action that runs a command (reload among them) unless fzf
+# is started with --listen-unsafe, which would let anything that reaches the
+# socket run commands; it does take trigger, which runs what ccs itself bound
+# to the key. Pressing the key does the same thing: list again from the cache.
+BG_RELOAD_KEY="f12"
+# bg_notify RC — tell the open list that the scan behind it has ended: on
+# success a reload, which brings in what the scan found (the cursor stays on
+# the row it was on: --track --id-nth), on failure the label saying the
+# settings file could not be read. It does nothing when the list is not open:
+# no socket of ccs's own, or ccs has already ended (its result file goes with
+# it). bash 3.2, and no dependency beyond node, which ccs needs anyway.
+bg_notify() {
+  local n=0 body
+  while [[ ! -S "$BG_SOCK" && -d "$BG_SOCK_DIR" && -e "$BG_SCAN_RC_FILE" ]] && (( n < 50 )); do
+    sleep 0.1
+    n=$(( n + 1 ))
+  done
+  [[ -S "$BG_SOCK" ]] || return 0
+  if [[ "$1" == 0 ]]; then
+    body="trigger(${BG_RELOAD_KEY})"
+  else
+    body="change-list-label(${BG_FAILED_LABEL})"
+  fi
+  CCS_POST_SOCK="$BG_SOCK" CCS_POST_BODY="$body" "$CCS_RUNNER" -e '
+    const net = require("net");
+    const body = process.env.CCS_POST_BODY;
+    const c = net.connect(process.env.CCS_POST_SOCK);
+    c.setTimeout(5000, () => c.destroy());
+    c.on("error", () => {});
+    c.on("data", () => c.destroy());
+    c.on("connect", () => c.write("POST / HTTP/1.1\r\nContent-Length: " +
+      Buffer.byteLength(body) + "\r\n\r\n" + body));
+  '
+}
+if (( ! DO_REFRESH && ! NO_SCAN )) && [[ -s "$STATE_DB" ]]; then
+  BG_SCAN=1
+  SCAN_RAN=1
+  # repos.yml's update_check, read here as the scan would have said it.
+  case "$CFG_UPDATE_CHECK" in
+    false) UPDATE_CHECK_CFG="off" ;;
+    true|"") UPDATE_CHECK_CFG="on" ;;
+  esac
+  BG_SCAN_RC_FILE=$(mktemp "${TMPDIR:-/tmp}/ccs-scan-rc.XXXXXX")
+  trap 'rm -f ${SCAN_ERR_FILE:+"$SCAN_ERR_FILE"} ${LIST_ERR_FILE:+"$LIST_ERR_FILE"} ${BG_SCAN_RC_FILE:+"$BG_SCAN_RC_FILE" "$BG_SCAN_RC_FILE.reloaded"}; rm -rf ${BG_SOCK_DIR:+"$BG_SOCK_DIR"}' EXIT
+  # The socket the scan tells the list through. fzf listens on a Unix socket
+  # since 0.66, takes trigger since 0.65 and can hold the cursor on a row
+  # across a reload since 0.71 (--track --id-nth), so 0.71 is the line; an
+  # older fzf reloads the old way (BG_BINDS below). The socket goes in a
+  # folder of its own that only its owner can enter (mktemp -d), and a path
+  # longer than a Unix socket takes (104 bytes on macOS) is avoided by using
+  # /tmp when TMPDIR is long.
+  if fzf_at_least 0 71; then
+    __sock_base="${TMPDIR:-/tmp}"
+    (( ${#__sock_base} > 70 )) && __sock_base=/tmp
+    BG_SOCK_DIR=$(mktemp -d "${__sock_base%/}/ccs-sock.XXXXXX") || BG_SOCK_DIR=""
+    unset __sock_base
+    if [[ -n "$BG_SOCK_DIR" ]]; then
+      chmod 700 "$BG_SOCK_DIR"
+      BG_SOCK="${BG_SOCK_DIR}/fzf.sock"
+      tx BG_FAILED_LABEL list_label_config_failed
+    fi
+  fi
+  (
+    rc=0
+    "${TSX_RUN[@]}" "${CCS_SCAN}" --quiet </dev/null >/dev/null 2>"$SCAN_ERR_FILE" || rc=$?
+    # Gone when ccs has already ended (a pick before the scan was done).
+    if [[ -e "$BG_SCAN_RC_FILE" ]]; then
+      printf '%s\n' "$rc" > "$BG_SCAN_RC_FILE"
+      [[ -n "$BG_SOCK" ]] && bg_notify "$rc" </dev/null >/dev/null 2>&1
+    fi
+    true
+  ) &
+elif (( DO_REFRESH || ! NO_SCAN )); then
   SCAN_RAN=1
   SCAN_ARGS=(--quiet --print-settings)
   (( DO_REFRESH )) && SCAN_ARGS=(--force "${SCAN_ARGS[@]}")
@@ -878,63 +994,7 @@ tx MSG_COPIED_CMD list_copied_cmd
 tx MSG_COPIED_ID list_copied_id
 tx MSG_NO_REPO_DELETE list_no_repo_delete
 
-CLIP_BINDS=()
-if [[ -n "$CLIP_CMD" ]]; then
-  # ctrl-y: build "cd CWD && COMMAND [--resume UUID]" depending on kind ({4})
-  # Keep fzf open (no +abort) and briefly flash a header confirming the copy.
-  # cwd/uuid are %q-quoted: the clipboard line gets pasted into a live shell,
-  # so a tainted cwd must arrive as an inert literal, never as syntax (audit
-  # H-1 defense-in-depth — intake sanitization in ccs-scan is the first gate).
-  # group:* (display-only header) and separator rows have no command, so
-  # nothing is built or copied for them.
-  CLIP_BINDS+=(--bind "ctrl-y:execute-silent(
-    kk={4}; cwd={5}; cmd={6};
-    case \"\$kk\" in
-      resume:*) uuid=\${kk#resume:}; printf 'cd %q && %s --resume %q' \"\$cwd\" \"\$cmd\" \"\$uuid\" | ${CLIP_CMD} ;;
-      new:*)    printf 'cd %q && %s' \"\$cwd\" \"\$cmd\" | ${CLIP_CMD} ;;
-    esac
-  )+change-header(${MSG_COPIED_CMD})")
-  # ctrl-i: copy UUID (resume) or repo path (new, group header)
-  CLIP_BINDS+=(--bind "ctrl-i:execute-silent(
-    kk={4};
-    case \"\$kk\" in
-      resume:*)      printf '%s' \"\${kk#resume:}\" | ${CLIP_CMD} ;;
-      new:*|group:*) printf '%s' {5} | ${CLIP_CMD} ;;
-    esac
-  )+change-header(${MSG_COPIED_ID})")
-fi
-
-# ctrl-d: delete session (resume only). Repo (new) rows and group headers
-# cannot be deleted from ccs — repos.yml is the source of truth; edit it
-# directly to remove.
-DELETE_BIND=(--bind "ctrl-d:execute(
-  kk={4};
-  case \"\$kk\" in
-    resume:*)      bash '${CCS_DELETE}' \"\${kk#resume:}\" ;;
-    new:*|group:*) echo '${MSG_NO_REPO_DELETE}'; read -r -n1 _ ;;
-  esac
-)+reload(bash '${CCS_TSX_SH}' '${CCS_LIST}'${LIST_ARGS_STR})")
-
-# enter / double-click on a heading, a group header (KIND=group, a repos.yml
-# entry with `launch: false`) or an empty result keep the picker open and say
-# why nothing opened (a one-line header flash); any cursor move puts the
-# usual guide line back (focus). The `transform:` form takes the rest of the
-# string as its argument, so the `)` of the case patterns cannot end it
-# early. fzf runs the command with $SHELL -c; the test itself goes through
-# `bash -c` so a non-POSIX login shell (fish) cannot break Enter on every row.
-tx MSG_ON_GROUP list_on_group
-tx MSG_ON_SEPARATOR list_on_separator
-tx MSG_NO_MATCH list_no_match
-GROUP_BINDS=()
-for key in enter double-click; do
-  GROUP_BINDS+=(--bind "${key}:transform:bash -c 'case \$1 in group:*) echo \"change-header(${MSG_ON_GROUP})\" ;; separator:*) echo \"change-header(${MSG_ON_SEPARATOR})\" ;; \"\") echo \"change-header(${MSG_NO_MATCH})\" ;; *) echo accept ;; esac' _ {4}")
-done
-
-# ctrl-r: force refresh
-REFRESH_BIND=(--bind "ctrl-r:execute(bash '${CCS_TSX_SH}' '${CCS_SCAN}' --force --quiet)+reload(bash '${CCS_TSX_SH}' '${CCS_LIST}'${LIST_ARGS_STR})")
-
-# ── Header (adaptive to terminal width) ──────────────────────────────────────
-# Note: ^D deletes SESSIONS only; repos are managed via ~/.config/ccs/repos.yml
+# ── Terminal width (the action row, the header and the labels) ─────────────
 # Asks the terminal itself: `tput cols 2>/dev/null` inside $() sees no terminal
 # on stdout or stderr and answers 80 at any width. COLUMNS wins when exported.
 terminal_cols() {
@@ -948,6 +1008,151 @@ terminal_cols() {
   if [[ "$size" =~ ^[1-9][0-9]*$ ]]; then echo "$size"; else echo 80; fi
 }
 COLS=$(terminal_cols)
+
+# ── Action row (Settings, Language, Help) ────────────────────────────────────
+# One line above the guide line, under the frame's title. The header is both
+# lines, so every header flash below (change-header) puts the row back first.
+# A click is told apart by column, not by $FZF_CLICK_HEADER_WORD: with the tab
+# delimiter the "word" is the whole row, and fzf 0.61 shifts it on a row with
+# colors. The column is the same on 0.61 and later. The columns are counted
+# here from the string tables' words and widths (fzf counts ⚙ as 1 cell and
+# 🌐 as 2); ccs-actions.sh maps a click to an action with them.
+# defaults.action_row: false hides the row (the keys F1 F2 F3 still work).
+ACTION_ROW=1
+[[ "$CFG_ACTION_ROW" == false ]] && ACTION_ROW=0
+tx ACT_SETTINGS list_action_settings
+tx ACT_SETTINGS_W list_action_settings_width
+[[ "$ACT_SETTINGS_W" =~ ^[0-9]{1,2}$ ]] || ACT_SETTINGS_W=${#ACT_SETTINGS}
+tx ACT_HELP list_action_help
+tx ACT_HELP_W list_action_help_width
+[[ "$ACT_HELP_W" =~ ^[0-9]{1,2}$ ]] || ACT_HELP_W=${#ACT_HELP}
+# The language now in use is bold and underlined; 22/24 turn only those off,
+# so the header's own color stays.
+ACT_ON=$'\e[1;4m' ACT_OFF=$'\e[22;24m'
+ACT_EN="English" ACT_JA="日本語"
+case "$CCS_LANG_RESOLVED" in
+  en) ACT_EN="${ACT_ON}${ACT_EN}${ACT_OFF}" ;;
+  ja) ACT_JA="${ACT_ON}${ACT_JA}${ACT_OFF}" ;;
+esac
+# The longest form that fits the header's width: with the keys, without
+# them, the symbols and the two languages, the symbols only. The header is
+# as wide as the frame when the preview is below (under 104 columns) and
+# as the list's half when it is on the right (fzf cuts a longer line, and a
+# cut word cannot be clicked). act_put adds a piece and its column range.
+if (( COLS >= 104 )); then ACT_FIT=$(( (COLS - 16) / 2 )); else ACT_FIT=$(( COLS - 10 )); fi
+act_put() { # act_put TEXT WIDTH [ACTION]
+  [[ -n "${3:-}" ]] && ACT_RANGES+="${ACT_RANGES:+ }${ACT_COL}-$(( ACT_COL + $2 - 1 )):$3"
+  ACT_TEXT+="$1"
+  ACT_COL=$(( ACT_COL + $2 ))
+}
+act_build() { # act_build FORM (1 keys, 2 words, 3 symbols and languages, 4 symbols)
+  ACT_TEXT="" ACT_RANGES="" ACT_COL=1
+  case $1 in
+    1) act_put "⚙ ${ACT_SETTINGS}(F2)" $(( ACT_SETTINGS_W + 6 )) settings ;;
+    2) act_put "⚙ ${ACT_SETTINGS}" $(( ACT_SETTINGS_W + 2 )) settings ;;
+    *) act_put "⚙" 1 settings ;;
+  esac
+  if (( $1 == 1 )); then act_put "  " 2; else act_put "   " 3; fi
+  act_put "🌐" 2 next
+  if (( $1 < 4 )); then
+    act_put " " 1
+    act_put "$ACT_EN" 7 en
+    act_put " / " 3
+    act_put "$ACT_JA" 6 ja
+    (( $1 == 1 )) && act_put "(F3)" 4 next
+  fi
+  if (( $1 == 1 )); then act_put "  " 2; else act_put "   " 3; fi
+  case $1 in
+    1) act_put "? ${ACT_HELP}(F1)" $(( ACT_HELP_W + 6 )) help ;;
+    2) act_put "? ${ACT_HELP}" $(( ACT_HELP_W + 2 )) help ;;
+    *) act_put "?" 1 help ;;
+  esac
+}
+for __f in 1 2 3 4; do
+  act_build "$__f"
+  (( ACT_COL - 1 <= ACT_FIT )) && break
+done
+unset __f
+ACTION_ROW_TEXT="$ACT_TEXT"
+CCS_ACT_RANGES="$ACT_RANGES"
+HDR_TOP=""
+(( ACTION_ROW )) && HDR_TOP="${ACTION_ROW_TEXT}"$'\n'
+CCS_ACT_SH="${SCRIPT_DIR}/ccs-actions.sh"
+# What ccs-actions.sh reads (fzf runs it): the Settings page's values, the
+# row to put back over a flash, and the column ranges. All CCS_ACT_*, taken
+# out of the environment again once fzf is done (never passed to claude).
+# The values this run started with (the page says "from the next start" by
+# one that repos.yml now differs from).
+CCS_ACT_UPDATE=ON
+[[ "$UPDATE_CHECK_CFG" == off ]] && CCS_ACT_UPDATE=OFF
+CCS_ACT_ROW_SHOWN=ON
+(( ACTION_ROW )) || CCS_ACT_ROW_SHOWN=OFF
+CCS_ACT_LANG_SOURCE="$CCS_LANG_SOURCE"
+CCS_ACT_HDR_TOP="$HDR_TOP"
+export CCS_ACT_RANGES CCS_ACT_UPDATE CCS_ACT_ROW_SHOWN CCS_ACT_LANG_SOURCE CCS_ACT_HDR_TOP
+ACTION_BINDS=(
+  --bind "f1:transform:bash '${CCS_ACT_SH}' help"
+  --bind "f2:transform:bash '${CCS_ACT_SH}' settings"
+  --bind "f3:transform:bash '${CCS_ACT_SH}' lang next {q}"
+)
+# A click on the header: the row, and the settings page's switches (these
+# work with the row hidden too).
+ACTION_BINDS+=(--bind "click-header:transform:bash '${CCS_ACT_SH}' click {q}")
+(( ACTION_ROW )) && ACTION_BINDS+=(--header-first)
+
+CLIP_BINDS=()
+if [[ -n "$CLIP_CMD" ]]; then
+  # ctrl-y: build "cd CWD && COMMAND [--resume UUID]" depending on kind ({4})
+  # Keep fzf open (no +abort) and briefly flash a header confirming the copy.
+  # cwd/uuid are %q-quoted: the clipboard line gets pasted into a live shell,
+  # so a tainted cwd must arrive as an inert literal, never as syntax (audit
+  # H-1 defense-in-depth — intake sanitization in ccs-scan is the first gate).
+  # Separator rows have no command, so nothing is built or copied for them.
+  CLIP_BINDS+=(--bind "ctrl-y:execute-silent(
+    kk={4}; cwd={5}; cmd={6};
+    case \"\$kk\" in
+      resume:*) uuid=\${kk#resume:}; printf 'cd %q && %s --resume %q' \"\$cwd\" \"\$cmd\" \"\$uuid\" | ${CLIP_CMD} ;;
+      new:*)    printf 'cd %q && %s' \"\$cwd\" \"\$cmd\" | ${CLIP_CMD} ;;
+    esac
+  )+change-header(${HDR_TOP}${MSG_COPIED_CMD})")
+  # ctrl-i: copy UUID (resume) or repo path (new)
+  CLIP_BINDS+=(--bind "ctrl-i:execute-silent(
+    kk={4};
+    case \"\$kk\" in
+      resume:*)      printf '%s' \"\${kk#resume:}\" | ${CLIP_CMD} ;;
+      new:*)         printf '%s' {5} | ${CLIP_CMD} ;;
+    esac
+  )+change-header(${HDR_TOP}${MSG_COPIED_ID})")
+fi
+
+# ctrl-d: delete session (resume only). Repo (new) rows cannot be deleted
+# from ccs — repos.yml is the source of truth; edit it directly to remove.
+DELETE_BIND=(--bind "ctrl-d:execute(
+  kk={4};
+  case \"\$kk\" in
+    resume:*)      bash '${CCS_DELETE}' \"\${kk#resume:}\" ;;
+    new:*)         echo '${MSG_NO_REPO_DELETE}'; read -r -n1 _ ;;
+  esac
+)+reload(bash '${CCS_TSX_SH}' '${CCS_LIST}'${LIST_ARGS_STR})")
+
+# enter / double-click on a heading row or an empty result keep the picker
+# open and say why nothing opened (a one-line header flash); any cursor move
+# puts the usual guide line back (focus). The `transform:` form takes the rest
+# of the string as its argument, so the `)` of the case patterns cannot end it
+# early. fzf runs the command with $SHELL -c; the test itself goes through
+# `bash -c` so a non-POSIX login shell (fish) cannot break Enter on every row.
+tx MSG_ON_SEPARATOR list_on_separator
+tx MSG_NO_MATCH list_no_match
+ENTER_BINDS=()
+for key in enter double-click; do
+  ENTER_BINDS+=(--bind "${key}:transform:bash -c 'case \$1 in separator:*) echo \"change-header(${HDR_TOP}${MSG_ON_SEPARATOR})\" ;; \"\") echo \"change-header(${HDR_TOP}${MSG_NO_MATCH})\" ;; *) echo accept ;; esac' _ {4}")
+done
+
+# ctrl-r: force refresh
+REFRESH_BIND=(--bind "ctrl-r:execute(bash '${CCS_TSX_SH}' '${CCS_SCAN}' --force --quiet)+reload(bash '${CCS_TSX_SH}' '${CCS_LIST}'${LIST_ARGS_STR})")
+
+# ── Header (adaptive to terminal width) ──────────────────────────────────────
+# Note: ^D deletes SESSIONS only; repos are managed via ~/.config/ccs/repos.yml
 
 # ── Version and copyright (fzf border label) ─────────────────────────────────
 # The frame already exists, so the label costs no list row, and
@@ -1055,13 +1260,13 @@ print_update_note() {
 
 # ── Launch fzf ───────────────────────────────────────────────────────────────
 # The list shows column 1 only — ccs-list puts the whole line there.
-#   --no-sort      the list keeps its order while filtering: typing a group's
-#                  name shows the group, then its projects, then their
+#   --no-sort      the list keeps its order while filtering: typing a
+#                  project's name shows it, then the projects in its folder, then their
 #                  conversations — a score sort put the conversations first
 #   --header-border=none / preview below under 50 columns
 #                  keep 8 list rows visible on an 80x24 terminal (5 with a
 #                  boxed guide line and a 45% preview)
-#   --no-hscroll   a match far right (the group's name after a description)
+#   --no-hscroll   a match far right (the parent's name after a description)
 #                  must not scroll the row and hide the project's own name
 #   change:first   fzf keeps the cursor's row number across a query change;
 #                  every edit goes back to the top match instead
@@ -1073,6 +1278,7 @@ print_update_note() {
 #                  there are rows; the result binding already runs bash, so a
 #                  cursor move still costs no process
 tx SIMPLE_HEADER list_guide
+export CCS_ACT_GUIDE="$SIMPLE_HEADER"
 tx LIST_LABEL list_label
 if (( SCAN_FAILED )); then
   tx LIST_LABEL list_label_config_failed
@@ -1084,9 +1290,67 @@ elif [[ -n "$UPDATE_LATEST" ]] && (( COLS >= 44 )); then
 fi
 tx INPUT_LABEL list_input_label
 tx PREVIEW_LABEL list_preview_label
+export CCS_ACT_PREVIEW_LABEL="$PREVIEW_LABEL"
 tx GHOST list_ghost
+# fzf 0.61 lets a ghost wider than the search box run out of the frame
+# (and the frame then breaks), with the header above it or below; later fzf cuts
+# it. The box holds COLS - 6 cells: the prompt (3) and the count (7) first.
+tx GHOST_W list_ghost_width
+[[ "$GHOST_W" =~ ^[0-9]{1,3}$ ]] || GHOST_W=${#GHOST}
+if ! fzf_at_least 0 62 && (( GHOST_W + 10 > COLS - 6 )); then
+  GHOST=""
+fi
 LIST_FAILED=0
 ROWS=$("${TSX_RUN[@]}" "${CCS_LIST}" "${LIST_FLAGS[@]+"${LIST_FLAGS[@]}"}" 2>"$LIST_ERR_FILE") || LIST_FAILED=1
+# bg_scan_done — waits for the scan started behind the list (at most 2
+# minutes) and takes its result: SCAN_FAILED when it ended with an error.
+bg_scan_done() {
+  local n=0 rc=""
+  (( BG_SCAN )) || return 0
+  while [[ ! -s "$BG_SCAN_RC_FILE" ]] && (( n < 1200 )); do
+    sleep 0.1
+    n=$(( n + 1 ))
+  done
+  rc=$(cat "$BG_SCAN_RC_FILE" 2>/dev/null) || rc=""
+  [[ -n "$rc" && "$rc" != 0 ]] && SCAN_FAILED=1
+  BG_SCAN=0
+  # Waited for here, so nothing is left for the socket to tell: taking its
+  # folder now also lets the scan's own process stop waiting for the socket.
+  rm -rf ${BG_SOCK_DIR:+"$BG_SOCK_DIR"}
+  BG_SOCK_DIR=""
+}
+# Nothing to show from the cache (or no list from it): wait for the scan
+# behind it and read the list again, as a scan-first start would show it.
+if (( BG_SCAN )) && { (( LIST_FAILED )) || [[ "$ROWS" != *$'\t'new:* && "$ROWS" != *$'\t'resume:* ]]; }; then
+  bg_scan_done
+  (( SCAN_FAILED )) && stop_on_package_config "$SCAN_ERR_FILE"
+  LIST_FAILED=0
+  ROWS=$("${TSX_RUN[@]}" "${CCS_LIST}" "${LIST_FLAGS[@]+"${LIST_FLAGS[@]}"}" 2>"$LIST_ERR_FILE") || LIST_FAILED=1
+fi
+# The reload when the scan behind the list is done. With a socket of its own
+# (fzf 0.71+) the scan asks for the reload when it has ended, so the list
+# answers keys and moves the cursor the whole time it runs, and fzf holds the
+# cursor on the row it was on, by the row's key, not by its number
+# (--track --id-nth). Without one (an older fzf) fzf's load event reloads
+# through ccs-actions.sh bg-load, which waits for the scan's result file and
+# lists again: the list waits with it, and the cursor keeps its place by
+# number, so it can end up on another row. Either way the query stays, and a
+# failed scan leaves the cached list with the "settings file could not be
+# read" label.
+BG_BINDS=()
+if (( BG_SCAN )) && [[ -n "$BG_SOCK" ]]; then
+  BG_BINDS=(
+    --listen "$BG_SOCK"
+    --track --id-nth=4
+    --bind "${BG_RELOAD_KEY}:reload(bash '${CCS_TSX_SH}' '${CCS_LIST}'${LIST_ARGS_STR})"
+  )
+elif (( BG_SCAN )); then
+  tx CCS_ACT_BG_FAILED_LABEL list_label_config_failed
+  export CCS_ACT_BG_RC="$BG_SCAN_RC_FILE" CCS_ACT_BG_FAILED_LABEL
+  export CCS_ACT_BG_MARK="${BG_SCAN_RC_FILE}.reloaded"
+  export CCS_ACT_LIST_ARGS="${LIST_ARGS_STR# }" CCS_ACT_LIST_MOD="$CCS_LIST"
+  BG_BINDS=(--bind "load:transform:bash '${CCS_ACT_SH}' bg-load")
+fi
 (( LIST_FAILED )) && stop_on_package_config "$LIST_ERR_FILE"
 # A bash match, not `printf | grep -q`: grep -q exits at the first hit,
 # printf then dies of SIGPIPE, and pipefail turns that into "no rows".
@@ -1115,8 +1379,9 @@ SELECTED=$(printf '%s\n' "$ROWS" | fzf \
   --style=full:rounded --border=rounded \
   --border-label="${BORDER_LABEL}" --border-label-pos=3 \
   --list-label="${LIST_LABEL}" --input-label="${INPUT_LABEL}" --preview-label="${PREVIEW_LABEL}" \
-  --header="${SIMPLE_HEADER}" --header-border=none \
+  --header="${HDR_TOP}${SIMPLE_HEADER}" --header-border=none \
   --ghost="${GHOST}" \
+  --query="${RESTART_QUERY}" \
   --prompt='🔎 ' --pointer='▶' --highlight-line \
   --info=inline-right --layout=reverse --height=100% \
   --color='label:blue:bold,border:gray,header:gray,pointer:blue,hl:red,hl+:red' \
@@ -1125,12 +1390,31 @@ SELECTED=$(printf '%s\n' "$ROWS" | fzf \
   "${CLIP_BINDS[@]+"${CLIP_BINDS[@]}"}" \
   "${DELETE_BIND[@]}" \
   "${REFRESH_BIND[@]}" \
-  "${GROUP_BINDS[@]}" \
-  --bind "focus:change-header(${SIMPLE_HEADER})" \
-  --bind "zero:unbind(focus)+change-header(${MSG_NO_MATCH})" \
+  "${ENTER_BINDS[@]}" \
+  "${ACTION_BINDS[@]}" \
+  "${BG_BINDS[@]+"${BG_BINDS[@]}"}" \
+  --bind "focus:change-header(${HDR_TOP}${SIMPLE_HEADER})+change-preview-label(${PREVIEW_LABEL})" \
+  --bind "zero:unbind(focus)+change-header(${HDR_TOP}${MSG_NO_MATCH})" \
   --bind "change:first" \
   --bind "result:transform:bash -c 'case \$1 in separator:*) echo \"rebind(focus)+down\" ;; ?*) echo \"rebind(focus)\" ;; esac' _ {4}" \
 ) || FZF_RC=$?
+unset "${!CCS_ACT_@}"
+# The scan behind the list: its result when it has ended (a pick made
+# before it does not wait for it; it goes on and the next start has it).
+if (( BG_SCAN )) && [[ -s "$BG_SCAN_RC_FILE" ]]; then
+  bg_scan_done
+fi
+# The language switch on the action row: ccs-actions.sh saved the language
+# and ended fzf with this line (US, a word, a tab, the query), as rows never
+# hold a control character. ccs starts again here, not inside fzf, so the
+# next pick does not run inside this $( ).
+if (( FZF_RC == 0 )) && [[ "$SELECTED" == $'\x1f'ccs-restart$'\t'* ]]; then
+  export CCS_RESTART_QUERY="${SELECTED#*$'\t'}"
+  # exec takes the place of this shell, so the EXIT trap never runs: the
+  # socket's folder (the next start makes its own) goes here instead.
+  rm -rf ${BG_SOCK_DIR:+"$BG_SOCK_DIR"}
+  exec bash "${SCRIPT_DIR}/ccs" "${RESTART_ARGS[@]+"${RESTART_ARGS[@]}"}"
+fi
 print_scan_notes
 print_update_note
 if (( FZF_RC != 0 )) || [[ -z "$SELECTED" ]]; then
@@ -1148,7 +1432,7 @@ fi
 # (H6 fix). The three `_` placeholders skip columns 1-3.
 # Tabs are swapped for US (\x1f) first: TAB is IFS whitespace, so a plain
 # `IFS=$'\t' read` merges runs of tabs, and an empty column (a repo without a
-# description, a group header's empty BADGES) shifted every later field —
+# description, an empty BADGES) shifted every later field —
 # KIND_KEY came back holding the cwd. \x1f is not IFS whitespace, so empty
 # fields survive, and it never occurs inside a row: every column is stripped
 # of (or rejected for) control characters upstream.
@@ -1162,11 +1446,10 @@ fi
 KIND="${KIND_KEY%%:*}"
 KEY="${KIND_KEY#*:}"
 
-# Separator row is a non-actionable divider (empty ROW_CWD/ROW_CMD by design),
-# and a group header (`launch: false`) is display-only (empty ROW_CMD) — the
-# enter binding above keeps them from being picked; this is the safety net.
+# Separator row is a non-actionable divider (empty ROW_CWD/ROW_CMD by design)
+# — the enter binding above keeps it from being picked; this is the safety net.
 # Short-circuit here so the downstream ROW_CMD empty-check doesn't misfire.
-[[ "$KIND" == "separator" || "$KIND" == "group" ]] && exit 0
+[[ "$KIND" == "separator" ]] && exit 0
 
 if [[ -z "$ROW_CMD" ]]; then
   say_err pick_unparsable
@@ -1203,8 +1486,8 @@ case "$KIND" in
       exit 1
     fi
     ;;
-  separator|group)
-    # Defensive: separator/group should already be short-circuited above.
+  separator)
+    # Defensive: separator should already be short-circuited above.
     # Kept as a safety net in case row-parse order ever changes.
     exit 0
     ;;

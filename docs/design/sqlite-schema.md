@@ -61,11 +61,21 @@ CREATE INDEX idx_repos_path ON repos(path);
 CREATE INDEX idx_repos_disabled ON repos(disabled);
 
 -- v3: repos.yml の launch / label（ADD COLUMN なので列は表の末尾に付く）
-ALTER TABLE repos ADD COLUMN launch INTEGER NOT NULL DEFAULT 1; -- 0 = 表示だけのグループ見出し
+ALTER TABLE repos ADD COLUMN launch INTEGER NOT NULL DEFAULT 1; -- v6 で落とした
 ALTER TABLE repos ADD COLUMN label  TEXT    NOT NULL DEFAULT ''; -- 表示名（空なら name）
+
+-- v6: グループの仕組みを外したので launch と lead を落とす
+ALTER TABLE repos DROP COLUMN launch;
+ALTER TABLE repos DROP COLUMN lead;
+DELETE FROM meta WHERE key = 'logical_groups';
+
+-- v7: repos.yml の pin（0 = 普通の行・それ以外は repos.yml の中の順番）
+ALTER TABLE repos ADD COLUMN pin INTEGER NOT NULL DEFAULT 0;
 ```
 
-v3 の列の互換: 古い版（0.2.3 以前）は repos の INSERT/SELECT で列名を明示しているので、v3 のキャッシュでも動く（新しい列は INSERT で既定値になり、SELECT では読まれない）。逆に readonly・マイグレーションなしで開く ccs-list / ccs-preview が v2 のキャッシュに当たった時は、`reposV3Columns()` が `1 AS launch, '' AS label` で既定値を補う（`getMeta` と同じ「落ちずに既定値へ」の扱い）。
+v3 の列の互換: 古い版（0.2.3 以前）は repos の INSERT/SELECT で列名を明示しているので、v3 のキャッシュでも動く（新しい列は INSERT で既定値になり、SELECT では読まれない）。逆に readonly・マイグレーションなしで開く ccs-list / ccs-preview が v2 のキャッシュに当たった時は、`reposAddedColumns()` が `'' AS label, 0 AS pin` で既定値を補う（`getMeta` と同じ「落ちずに既定値へ」の扱い）。
+
+v6 は列を落とす向きなので、この互換はここで切れる: v6 のキャッシュを前の版の ccs（0.6.0 まで）で使うと、一覧は出る（その ccs の `reposV3Columns()` が無い列を既定値で補う）が、走査が `table repos has no column named launch` で止まり（終了 1）、キャッシュを更新できない。その `doctor` は `cache_schema_newer` の warn。`rm ~/.cache/ccs/state.db` でその ccs が作り直せる（CHANGELOG に書いてある）。0.6.0 の実機で確かめた。
 
 ### repo_stats
 
@@ -116,6 +126,7 @@ CREATE TABLE sessions (
   jsonl_size      INTEGER NOT NULL DEFAULT 0,
   jsonl_mtime     TEXT NOT NULL,              -- JSONLファイルの更新時刻（キャッシュ無効化用）
   indexed_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  scan_state      TEXT,                       -- v5: 前の走査でどこまで読んだか（JSON・NULL = 頭から読む）
   FOREIGN KEY (repo_name) REFERENCES repos(name) ON DELETE SET NULL
 );
 
@@ -123,6 +134,8 @@ CREATE INDEX idx_sessions_repo ON sessions(repo_name, last_activity_at DESC);
 CREATE INDEX idx_sessions_last_activity ON sessions(last_activity_at DESC);
 CREATE INDEX idx_sessions_cwd ON sessions(cwd);
 ```
+
+`scan_state`（v5・v0.7.1〜）: 差分読みのための JSON（`ccs-scan-sessions.ts` の ScanState・中身の版 1）。読んだ所（バイトの位置）・その時の大きさ・ino・位置の前の 1 バイト・頭 4KB の sha1・cwd / branch / 最初の user の文を見つけたか・summary の START が閉じていないか・最初と最後の時刻・件数。次の走査は、伸びたファイルを続きから読む。次の時は頭から読み直す: 大きさが減った・ino が違う・位置の前のバイトか頭が違う・summary が開いたまま・前の時の大きさが `jsonl_size` と違う（古い ccs が書いた行）・`scan_state` が NULL。最後の行が改行なしで JSON として読めない時は、次の回にその行の頭から読む。続きから読んだ結果は、頭から読んだ結果と同じ（checker の試験）
 
 ### handoff_files / pending_items
 
@@ -174,7 +187,11 @@ CREATE TABLE meta (
 |---------|---------|---------|
 | 1 | v0.2.0 init | 初期テーブル群（repos, repo_stats, sessions, handoff_files, pending_items） |
 | 2 | 2026-06-12 レビュークリーンアップ（v0.2.1） | meta テーブル追加（キー/値ストア、defaults_command 保存用） |
-| 3 | 2026-10-21 グループ見出しと表示名（未リリース） | repos に `launch`（既定 1）・`label`（既定 ''）を追加 |
+| 3 | 2026-10-21 グループ見出しと表示名（未リリース） | repos に `launch`（既定 1・v6 で削除）・`label`（既定 ''）を追加 |
+| 4 | 2026-10-21 統括の項目 | repos に `lead`（既定 0・v6 で削除）を追加 |
+| 5 | 2026-11-18 v0.7.1 差分読み | sessions に `scan_state`（TEXT・NULL 可）を追加。前の版の ccs も v5 のキャッシュを読み書きでき、その `doctor` は `cache_schema_newer` を出す |
+| 7 | 2026-12-15 v0.7.1 一番上に固定する行 | repos に `pin`（既定 0。0 = 普通の行、それ以外は `repos.yml` の中の順番で、一覧はその順に一番上へ出す）を追加。足すだけなので前の版の ccs も読み書きできる |
+| 6 | 2026-12-15 v0.7.1 グループを外す | repos から `launch`・`lead` を落とし、meta の `logical_groups` を消す。列を落とすので、前の版の ccs（0.6.0 まで）は v6 のキャッシュを更新できない（一覧は出る・走査が終了 1。`rm ~/.cache/ccs/state.db` で作り直せる） |
 
 ## 走査フロー
 
@@ -187,20 +204,29 @@ ccs 起動
   ├─ repos.yml 読み込み（ccs-config.ts: バリデーション + defaults解決）
   ├─ repos テーブルと差分比較（config_hash） → 変更分だけ UPSERT
   │    + meta.defaults_command に解決済みフォールバックを保存
-  ├─ ~/.claude/projects/ 走査（ccs-scan-sessions.ts）
-  │    JSONL mtime と sessions.jsonl_mtime 比較 → 変更分だけ再パース
+  ├─ ~/.claude/projects/ 走査（ccs-scan-sessions.ts・全体を 1 つの transaction）
+  │    readdir（withFileTypes）＋ stat。JSONL mtime と sessions.jsonl_mtime 比較 → 変更分だけ読む
+  │    伸びた物は scan_state の位置から先だけを読む（v5。読み直しの条件は sessions の注）
   │    50MB超は既存行の size/mtime だけ更新（再パースloop防止）
   │    cwd→repo 解決は lexical + realpath の最長プレフィックスマッチ
   │    → sessions に UPSERT / 消滅分 DELETE / 未マッピング再解決
-  ├─ 全リポジトリを並列走査（Promise.allSettled, 同時実行上限=8）
-  │    各リポジトリで:
-  │      - git rev-parse --is-inside-work-tree
-  │      - git branch --show-current
+  ├─ 全リポジトリを並列走査（Promise.allSettled, 同時実行上限=8・v0.7.1〜）
+  │    各項目で: git rev-parse --is-inside-work-tree --show-toplevel
+  │    toplevel ごとに 1 回だけ（同じリポの中の項目は結果を分ける）、前の回の
+  │    repo_stats.scan_duration_ms の大きい順に、次の 3 つを並行に:
+  │      - git status --porcelain=v2 --branch --no-ahead-behind（branch と変更の数）
   │      - git log -1 --format=%H%x00%s%x00%cI   （NUL区切り）
-  │      - git diff --shortstat
-  │      - ls handoff/ pendings/ claude-room/
+  │      - git diff --shortstat HEAD
+  │    各項目で: ls handoff/ pendings/ claude-room/
   │    → repo_stats に UPSERT（sessions から集計を再計算）
   └─ fzf 起動（DB読むだけ、高速）
+
+キャッシュがある時（v0.7.1〜・`--refresh`・`--no-scan`・初めての時を除く）: 上の走査を fzf の前に裏で始め、
+一覧は今のキャッシュですぐ出す。走査が終わったら 1 回だけ reload する（打っていた文字は残る）。fzf 0.71 以降では
+走査の側が ccs 自身の Unix ソケット（`--listen`）から頼むので、走査の間も一覧がキーに答え、カーソルは同じ行に残る
+（`--track --id-nth`）。それより前の fzf では今までどおり fzf の load で走査の終わりを待つ（その間は答えない）。
+走査は fzf の子にしない（早く選んで閉じても最後まで流れ、ロックを残さない）。失敗した時は一覧はキャッシュのまま、
+枠のラベルで知らせ、閉じた後に理由を出す。キャッシュの一覧が空の時は、走査を待ってから出す。
 ```
 
 ## マイグレーション戦略
@@ -210,7 +236,11 @@ const migrations = [
   { version: 1, up: `CREATE TABLE schema_version (...); ...初期DDL...` },
   { version: 2, up: `CREATE TABLE meta (...);` },
   { version: 3, up: `ALTER TABLE repos ADD COLUMN launch ...; ALTER TABLE repos ADD COLUMN label ...;` },
-  // 以降 version: 4, 5, ... を追加
+  { version: 4, up: `ALTER TABLE repos ADD COLUMN lead ...;` },
+  { version: 5, up: `ALTER TABLE sessions ADD COLUMN scan_state TEXT;` },
+  { version: 6, up: `ALTER TABLE repos DROP COLUMN launch; ALTER TABLE repos DROP COLUMN lead; DELETE FROM meta ...;` },
+  { version: 7, up: `ALTER TABLE repos ADD COLUMN pin INTEGER NOT NULL DEFAULT 0;` },
+  // 以降 version: 8, ... を追加
 ];
 
 function migrate(db: Database) {
@@ -232,7 +262,7 @@ function migrate(db: Database) {
 |---|---|
 | `repos` | `repos.yml` のファイルmtime変更 |
 | `repo_stats` | TTL 10秒 or ユーザー明示リフレッシュ（Ctrl-R） |
-| `sessions` | JSONLファイルのmtime変更 |
+| `sessions` | JSONLファイルのmtime変更（伸びた分だけ読む・v5） |
 | `handoff_files` / `pending_items` | ディレクトリmtime変更 |
 
 `ccs --refresh` で全テーブル強制再走査。

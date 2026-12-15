@@ -15,6 +15,7 @@
  */
 
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 
 import { getPaths, readConfig } from "./ccs-config.ts";
 import {
@@ -25,6 +26,7 @@ import {
   type Outcome,
 } from "./ccs-machine.ts";
 import { maskSecrets } from "./ccs-secrets.ts";
+import { sessionGate, sessionShown } from "./ccs-utils.ts";
 import { stripControlChars } from "./ccs-sanitize.ts";
 import { t } from "./ccs-i18n.ts";
 
@@ -69,6 +71,7 @@ async function quietScan(): Promise<boolean> {
 interface Row {
   uuid: string;
   repo_name: string | null;
+  cwd: string | null;
   last_activity_at: string | null;
   topic: string | null;
   mapped: number;
@@ -97,19 +100,25 @@ export async function sessionsOutcome(args: readonly string[]): Promise<Outcome>
   const withTitles = flags.booleans.has("--with-titles");
   const paths = getPaths();
 
-  // --project must name an entry of repos.yml as it is now.
-  if (project !== undefined) {
-    try {
-      const result = readConfig();
-      if (!result.found) {
+  // repos.yml as it is now: --project must name an entry of it, and
+  // defaults.hide_sessions_under says which conversations are left out. A
+  // missing repos.yml hides nothing (the list reads the same setting from the
+  // cache, where the last scan put it).
+  let hideUnder: string[] = [];
+  try {
+    const result = readConfig();
+    if (!result.found) {
+      if (project !== undefined) {
         return cliOutcome("config_missing", {}, t("note_config_missing"));
       }
-      if (!result.config.repos.some((r) => r.name === project)) {
+    } else {
+      hideUnder = result.config.settings.hideSessionsUnder;
+      if (project !== undefined && !result.config.repos.some((r) => r.name === project)) {
         return cliOutcome("repo_not_found");
       }
-    } catch (err) {
-      return configFailure(err);
     }
+  } catch (err) {
+    return configFailure(err);
   }
 
   let fresh = false;
@@ -127,7 +136,7 @@ export async function sessionsOutcome(args: readonly string[]): Promise<Outcome>
     try {
       rows = handle.db
         .prepare(
-          `SELECT s.uuid, s.repo_name, s.last_activity_at, s.topic,
+          `SELECT s.uuid, s.repo_name, s.cwd, s.last_activity_at, s.topic,
                   (r.name IS NOT NULL) AS mapped, r.disabled
              FROM sessions s
              LEFT JOIN repos r ON r.name = s.repo_name
@@ -142,6 +151,10 @@ export async function sessionsOutcome(args: readonly string[]): Promise<Outcome>
   }
 
   let unmapped = 0;
+  let hidden = 0;
+  // The same decision the list makes (ccs-utils sessionShown): the folder has
+  // to be there, inside $HOME, and outside the hidden folders.
+  const gate = sessionGate(homedir(), hideUnder);
   const byProject = new Map<string, Row[]>();
   for (const row of rows) {
     if (!UUID_RE.test(row.uuid)) continue;
@@ -151,6 +164,10 @@ export async function sessionsOutcome(args: readonly string[]): Promise<Outcome>
     }
     if (row.disabled) continue;
     if (project !== undefined && row.repo_name !== project) continue;
+    if (!sessionShown(row.cwd, gate)) {
+      hidden++;
+      continue;
+    }
     const list = byProject.get(row.repo_name) ?? [];
     list.push(row);
     byProject.set(row.repo_name, list);
@@ -171,5 +188,5 @@ export async function sessionsOutcome(args: readonly string[]): Promise<Outcome>
     more: Math.max(0, list.length - limit),
   }));
 
-  return okOutcome({ stale: !fresh, limit, projects, unmapped });
+  return okOutcome({ stale: !fresh, limit, projects, unmapped, hidden });
 }

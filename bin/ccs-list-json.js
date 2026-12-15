@@ -13,7 +13,6 @@
 import { statSync } from "node:fs";
 import { readConfig } from "./ccs-config.js";
 import { cliOutcome, configFailure, emit, okOutcome, onInterrupt, parseFlags, wantsJson, } from "./ccs-machine.js";
-import { readLogicalGroups } from "./ccs-groups.js";
 import { findParentRepo } from "./ccs-utils.js";
 const COMMAND = "list";
 function isDirectory(p) {
@@ -33,9 +32,7 @@ export function listItem(repo, parent, withPaths) {
         label: repo.label,
         description: repo.description,
         icon: repo.icon,
-        kind: repo.launch ? "repo" : "group",
-        launch: repo.launch,
-        lead: repo.lead,
+        pin: repo.pin,
         disabled: repo.disabled,
         parent: parent ? parent.name : null,
         tags: [...repo.tags],
@@ -44,19 +41,6 @@ export function listItem(repo, parent, withPaths) {
     if (withPaths)
         item.path = repo.path || null;
     return item;
-}
-/**
- * `groups[]`: the logical groups in defaults.groups_dir, read now (not from
- * the cache), with their members' repos.yml names in the file's order.
- */
-function logicalGroupsJson(dir, repos) {
-    return readLogicalGroups(dir, repos).groups.map((g) => ({
-        id: g.id,
-        label: g.label,
-        kind: "logical",
-        members: g.members,
-        unregistered_members: g.unregistered,
-    }));
 }
 /** The outcome of `ccs list` for these arguments (no printing). */
 export function listOutcome(args) {
@@ -71,24 +55,22 @@ export function listOutcome(args) {
     }
     const withPaths = flags.booleans.has("--with-paths");
     let repos;
-    let groupsDir = null;
     try {
         const result = readConfig();
         if (!result.found) {
             return cliOutcome("config_missing", {}, "no repos.yml yet (config_missing); `ccs init` creates one");
         }
         repos = result.config.repos;
-        groupsDir = result.config.settings.groupsDir;
     }
     catch (err) {
         return configFailure(err);
     }
     // The list tree's rule (ccs-list): the deepest enabled entry whose path
-    // holds this one; a disabled entry is never anyone's parent.
-    const enabled = repos.filter((r) => !r.disabled);
+    // holds this one; a disabled entry is never anyone's parent, and neither is
+    // a pinned one (it is listed on its own, above the heading).
+    const nestable = repos.filter((r) => !r.disabled && !r.pin);
     return okOutcome({
-        repos: repos.map((r) => listItem(r, findParentRepo(r, enabled), withPaths)),
-        groups: groupsDir ? logicalGroupsJson(groupsDir, repos) : [],
+        repos: repos.map((r) => listItem(r, r.pin ? null : findParentRepo(r, nestable), withPaths)),
     });
 }
 export function runList(args) {

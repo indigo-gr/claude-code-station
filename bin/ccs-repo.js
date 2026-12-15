@@ -238,6 +238,7 @@ export const SETTABLE_DEFAULTS = {
     "defaults.language": [...LANGUAGE_SETTINGS],
     "defaults.terminal": [...TERMINAL_APPS],
     "defaults.update_check": [true, false],
+    "defaults.action_row": [true, false],
 };
 export function configGet(args) {
     const flags = parseFlags(args, { booleans: ["--json", "--with-paths"] });
@@ -254,9 +255,15 @@ export function configGet(args) {
     catch (err) {
         return configFailure(err);
     }
-    const groupsDir = { set: Boolean(config?.settings.groupsDir) };
-    if (flags.booleans.has("--with-paths") && config?.settings.groupsDir) {
-        groupsDir.path = resolve(expandPath(config.settings.groupsDir));
+    // A path setting is a count, and its folders only with --with-paths (the
+    // same shape defaults.groups_dir had: paths are not printed by default).
+    const hideUnder = config?.settings.hideSessionsUnder ?? [];
+    const hideSessions = {
+        set: hideUnder.length > 0,
+        count: hideUnder.length,
+    };
+    if (flags.booleans.has("--with-paths") && hideUnder.length > 0) {
+        hideSessions.paths = [...hideUnder];
     }
     return okOutcome({
         settings: {
@@ -265,15 +272,17 @@ export function configGet(args) {
             "defaults.language": config?.settings.language ?? "auto",
             "defaults.terminal": config?.settings.terminal ?? null,
             "defaults.update_check": config?.settings.updateCheck ?? true,
-            "defaults.groups_dir": groupsDir,
+            "defaults.action_row": config?.settings.actionRow ?? true,
+            "defaults.hide_sessions_under": hideSessions,
         },
         allowed: SETTABLE_DEFAULTS,
     });
 }
 /**
- * `config get` without --json: one `key = value` line each (for people). The
- * groups_dir path is drawn like every path on the screen (pathForDisplay);
- * `--json` keeps it as written.
+ * `config get` without --json: one `key = value` line each (for people). A
+ * path setting shows how many folders it names, and the folders themselves
+ * only with --with-paths, drawn like every path on the screen
+ * (pathForDisplay); `--json` keeps them as written.
  */
 export function configGetText(outcome) {
     const settings = (outcome.body?.settings ?? {});
@@ -281,6 +290,11 @@ export function configGetText(outcome) {
         .map(([k, v]) => {
         if (v && typeof v === "object") {
             const o = v;
+            if (Array.isArray(o.paths))
+                return `${k} = ${o.paths.map(pathForDisplay).join("  ")}`;
+            if (typeof o.count === "number") {
+                return `${k} = ${o.count > 0 ? `(${o.count})` : "(not set)"}`;
+            }
             if (typeof o.path === "string")
                 return `${k} = ${pathForDisplay(o.path)}`;
             return `${k} = ${o.set ? "(set)" : "(not set)"}`;
@@ -289,7 +303,7 @@ export function configGetText(outcome) {
     })
         .join("\n");
 }
-const DEFAULT_KEYS = new Set(["defaults.ui", "defaults.language", "defaults.terminal", "defaults.update_check"]);
+const DEFAULT_KEYS = new Set(["defaults.ui", "defaults.language", "defaults.terminal", "defaults.update_check", "defaults.action_row"]);
 const ENTRY_KEYS = new Set(["label", "description"]);
 /** The value to write for this key, or undefined to delete the key. Throws EditStop. */
 function parseSetValue(key, raw) {
@@ -311,6 +325,7 @@ function parseSetValue(key, raw) {
                 stop("invalid_value");
             return raw;
         case "defaults.update_check":
+        case "defaults.action_row":
             if (raw === "true")
                 return true;
             if (raw === "false")

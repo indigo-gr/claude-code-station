@@ -34,7 +34,7 @@ import { t } from "./ccs-i18n.ts";
 // ---------------------------------------------------------------------------
 
 /** The machine interface's own version: minor = additions, major = breaks. */
-export const SCHEMA_VERSION = "1.0.0";
+export const SCHEMA_VERSION = "2.0.0";
 
 export const PRODUCT_ID = "ccs";
 
@@ -101,7 +101,6 @@ export type CliCode =
   | "key_not_settable"
   | "last_entry"
   | "flow_style_repos"
-  | "not_launchable"
   | "repo_disabled"
   | "session_cwd_unknown"
   | "command_unsafe"
@@ -149,7 +148,6 @@ export const CLI_CODE_STATUS: Readonly<Record<CliCode, Status>> = {
   key_not_settable: "rejected",
   last_entry: "rejected",
   flow_style_repos: "rejected",
-  not_launchable: "rejected",
   repo_disabled: "rejected",
   session_cwd_unknown: "rejected",
   command_unsafe: "rejected",

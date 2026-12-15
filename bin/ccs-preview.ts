@@ -4,7 +4,6 @@
  *
  * Invoked by fzf as: node bin/ccs-preview.ts <KIND:KEY> <CWD>
  *   KIND=new     → render repo preview (DB-backed state summary)
- *   KIND=group   → render group-header preview (path + nested entries)
  *   KIND=resume  → delegate to renderSessionPreview (conversation history)
  *
  * Each kind is drawn as a friendly "card" (plain words in the run's
@@ -16,14 +15,12 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { getPaths } from "./ccs-config.ts";
-import { getMeta, openDb, reposV3Columns, type DbHandle } from "./ccs-db.ts";
-import { groupsFromMeta } from "./ccs-groups.ts";
+import { openDb, reposAddedColumns, type DbHandle } from "./ccs-db.ts";
 import { renderSessionPreview } from "./ccs-preview-session.ts";
 import {
   formatFriendlyTime,
   truncate,
   repoDisplayName,
-  findParentRepo,
   tildePath,
 } from "./ccs-utils.ts";
 import {
@@ -59,24 +56,8 @@ interface RepoView {
   description: string;
   icon: string;
   label: string;
-  lead?: number;
   tags_json: string;
   custom_json: string;
-}
-
-interface GroupMemberView {
-  name: string;
-  path: string;
-  description: string;
-  icon: string;
-  launch: number;
-  label: string;
-  lead?: number;
-}
-
-/** A group's lead entry (`lead: true`) first, the rest in their given order — as in the list. */
-function leadFirst<T extends { lead?: number }>(rows: T[]): T[] {
-  return [...rows.filter((r) => r.lead === 1), ...rows.filter((r) => r.lead !== 1)];
 }
 
 interface StatsView {
@@ -118,60 +99,6 @@ const KNOWN_INTEGRATIONS: { key: string; label: string; format?: (v: string) => 
   { key: "github_repo", label: "GitHub" },
   { key: "figma_file", label: "Figma" },
 ];
-// ---------------------------------------------------------------------------
-// Group-header preview (repos.yml `launch: false`)
-// ---------------------------------------------------------------------------
-
-/**
- * A logical group's header (`group:@<id>`, from defaults.groups_dir): its
- * label and the entries listed under it. Never throws. False
- * when the cache holds no such group (a repos.yml header may be named `@…`).
- */
-function renderLogicalGroup(id: string): boolean {
-  const paths = getPaths();
-  let handle: DbHandle | null = null;
-  try {
-    handle = openDb(paths.stateDb, { readonly: true, skipMigrate: true });
-    const db = handle.db;
-    const group = groupsFromMeta(getMeta(db, "logical_groups")).find((g) => g.id === id);
-    if (!group) return false;
-    const listed = db
-      .prepare(
-        `SELECT name, path, description, icon, ${reposV3Columns(db)}
-           FROM repos WHERE disabled = 0`,
-      )
-      .all() as GroupMemberView[];
-    const entries = group.members
-      .map((n) => listed.find((r) => r.name === n))
-      .filter((r): r is GroupMemberView => r !== undefined);
-    const title = truncate(group.label, 60);
-    cardTitle(t("card_group_title", { icon: "🗂", name: title }));
-    console.log(t("card_group_is_heading"));
-    console.log("");
-    if (entries.length === 0) {
-      console.log(t("card_group_no_listed"));
-      return true;
-    }
-    cardField(
-      "🗂 ",
-      t("card_group_members", { n: entries.length }),
-      entries.map((r) => {
-        const desc = r.description ? `  ${dim(truncate(r.description, 40))}` : "";
-        return `${truncate(r.icon || "", 8) || "📁"} ${repoDisplayName(r)}${desc}`;
-      }),
-    );
-    return true;
-  } catch {
-    return false;
-  } finally {
-    try {
-      handle?.close();
-    } catch {
-      // ignore
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // ui: simple — cards
 // ---------------------------------------------------------------------------
@@ -248,7 +175,7 @@ function renderSimpleRepoCard(name: string, cwd: string): void {
     const repo = db
       .prepare(
         `SELECT name, path, description, icon, tags_json, custom_json,
-                ${reposV3Columns(db)}
+                ${reposAddedColumns(db)}
          FROM repos WHERE name = ?`,
       )
       .get(name) as RepoView | undefined;
@@ -271,10 +198,6 @@ function renderSimpleRepoCard(name: string, cwd: string): void {
     const folderExists = folder ? existsSync(folder) : false;
 
     cardTitle(t("card_repo_title", { name: repoDisplayName(repo) }));
-    if (repo.lead === 1) {
-      console.log(t("card_repo_lead"));
-      console.log("");
-    }
     if (repo.description) {
       console.log(`  ${truncate(repo.description, 200)}`);
       console.log("");
@@ -347,56 +270,6 @@ function renderSimpleRepoCard(name: string, cwd: string): void {
   });
 }
 
-function renderSimpleGroupCard(name: string): void {
-  if (name.startsWith("@") && renderLogicalGroup(name.slice(1))) return;
-  withDb((db) => {
-    const listed = db
-      .prepare(
-        `SELECT name, path, description, icon, ${reposV3Columns(db)}
-         FROM repos WHERE disabled = 0
-         ORDER BY name COLLATE NOCASE ASC`,
-      )
-      .all() as GroupMemberView[];
-    const group = listed.find((r) => r.name === name);
-    if (!group) {
-      cardNotice([
-        ...t("card_not_in_cache", { name: truncate(name, 40) }).split("\n"),
-      ]);
-      return;
-    }
-    cardTitle(t("card_group_title", { icon: "📂", name: repoDisplayName(group) }));
-    if (group.description) {
-      console.log(`  ${truncate(group.description, 200)}`);
-      console.log("");
-    }
-    console.log(t("card_group_is_heading"));
-    console.log("");
-
-    const entries = leadFirst(
-      listed.filter((r) => r !== group && findParentRepo(r, listed) === group),
-    );
-    if (entries.length === 0) {
-      console.log(t("card_group_empty"));
-      return;
-    }
-    cardField(
-      "🗂 ",
-      t("card_group_members", { n: entries.length }),
-      entries.map((r) => {
-        const desc = r.description ? `  ${dim(truncate(r.description, 40))}` : "";
-        const tag =
-          r.launch === 0
-            ? `  ${dim(t("card_tag_group"))}`
-            : r.lead === 1
-              ? `  ${dim(t("card_tag_lead"))}`
-              : "";
-        const icon = r.lead === 1 ? "👑" : truncate(r.icon || "", 8) || "📁";
-        return `${icon} ${repoDisplayName(r)}${desc}${tag}`;
-      }),
-    );
-  });
-}
-
 interface SessionCardView {
   cwd: string;
   last_activity_at: string;
@@ -416,7 +289,7 @@ async function renderSimpleSessionCard(uuid: string): Promise<void> {
       .get(uuid) as SessionCardView | undefined;
     if (row && row.repo_name) {
       const r = db
-        .prepare(`SELECT name, ${reposV3Columns(db)} FROM repos WHERE name = ?`)
+        .prepare(`SELECT name, ${reposAddedColumns(db)} FROM repos WHERE name = ?`)
         .get(row.repo_name) as { name: string; label: string } | undefined;
       row.repo_label = r ? repoDisplayName(r) : null;
     }
@@ -448,8 +321,6 @@ async function renderSimple(kind: string, key: string, cwd: string): Promise<voi
     await renderSimpleSessionCard(key);
   } else if (kind === "new") {
     renderSimpleRepoCard(key, cwd);
-  } else if (kind === "group") {
-    renderSimpleGroupCard(key);
   } else if (kind === "separator") {
     cardNotice([t("card_separator")]);
   } else {

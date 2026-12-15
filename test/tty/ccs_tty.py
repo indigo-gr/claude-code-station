@@ -23,6 +23,13 @@ steps.json is a list of objects, run in order:
     {"send": "Studio"}                type text (escapes: "\\r" Enter,
                                       "\\u001b" Esc, "\\u001b[B" Down, ...)
     {"settle": 0.6}                   wait until the screen stops changing
+    {"click": "text", "row": "other"} press and release the left mouse button
+                                      (SGR mouse) on the middle character of
+                                      `text`, on the first screen line that
+                                      holds both `text` and `row` (default:
+                                      `text` alone); the column counts cells
+    {"unlink": "/path"}               remove a file (gone already is fine), to
+                                      change the world under a running ccs
     {"snap": "name"}                  record the screen under `name`
     {"exit": 10}                      wait (seconds) for the process to end
 
@@ -343,6 +350,20 @@ class Screen:
     def lines(self) -> list[str]:
         return ["".join(row).rstrip() for row in self.grid]
 
+    def locate(self, text: str, row: str = "") -> tuple[int, int] | None:
+        """(line, cell column) of the middle character of `text`, 0-based."""
+        for r, cells in enumerate(self.grid):
+            joined, cols = "", []
+            for c, cell in enumerate(cells):
+                for ch in cell:
+                    joined += ch
+                    cols.append(c)
+            i = joined.find(text)
+            if i < 0 or (row and row not in joined):
+                continue
+            return r, cols[i + (len(text) - 1) // 2]
+        return None
+
     def text(self) -> str:
         return "\n".join(self.lines())
 
@@ -428,6 +449,23 @@ def main() -> int:
                 except OSError:
                     result["error"] = f"process gone before send {st['send']!r}"
                     break
+            elif "click" in st:
+                at = scr.locate(st["click"], st.get("row", ""))
+                if at is None:
+                    result["error"] = f"nothing to click: {st['click']!r} (row {st.get('row', '')!r})"
+                    break
+                r, c = at
+                try:
+                    for final in ("M", "m"):
+                        os.write(fd, f"\x1b[<0;{c + 1};{r + 1}{final}".encode("ascii"))
+                except OSError:
+                    result["error"] = f"process gone before click {st['click']!r}"
+                    break
+            elif "unlink" in st:
+                try:
+                    os.unlink(st["unlink"])
+                except FileNotFoundError:
+                    pass
             elif "settle" in st:
                 quiet = st["settle"]
                 end = time.time() + st.get("timeout", 15)

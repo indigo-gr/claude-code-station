@@ -35,12 +35,10 @@ export interface RepoEntry {
   disabled: boolean;
   scan: boolean;
   icon: string;
-  /** false = display-only group header: listed, never launched. */
-  launch: boolean;
   /** Display name for the NEW row / preview ("" = show `name`). */
   label: string;
-  /** true = the group's lead: listed first among its siblings (👑 in the list). */
-  lead: boolean;
+  /** true = listed first, above the heading, in repos.yml order. */
+  pin: boolean;
   custom: Record<string, unknown>;
   configHash: string;
 }
@@ -67,10 +65,15 @@ export interface CcsConfig {
     terminal: TerminalApp | null;
     /** defaults.update_check: false stops the update check like CCS_NO_UPDATE_CHECK. */
     updateCheck: boolean;
+    /** defaults.action_row: false hides the Settings / Language / Help row above the list. */
+    actionRow: boolean;
     /** defaults.language as written (auto = not set; an unknown value reads as auto, with a warning). */
     language: LanguageSetting;
-    /** defaults.groups_dir, `~` expanded and resolved; null = off. */
-    groupsDir: string | null;
+    /**
+     * defaults.hide_sessions_under: folders whose past conversations the list
+     * leaves out, `~` expanded and resolved. Empty = nothing is hidden.
+     */
+    hideSessionsUnder: string[];
   };
   repos: RepoEntry[];
 }
@@ -126,7 +129,7 @@ export class ConfigError extends Error {
  * (the message names paths and repos).
  */
 export interface ConfigWarning {
-  code: "unknown_key" | "path_missing" | "ui_classic_dropped" | "language_unknown";
+  code: "unknown_key" | "path_missing" | "ui_classic_dropped" | "language_unknown" | "groups_gone";
   message: string;
 }
 
@@ -150,11 +153,21 @@ const KNOWN_REPO_KEYS = new Set([
   "disabled",
   "scan",
   "icon",
-  "launch",
   "label",
-  "lead",
+  "pin",
   "custom",
 ]);
+
+/**
+ * Keys of the group mechanism, gone since v0.7.1 (`launch` and `lead` in an
+ * entry, `groups_dir` under `defaults`). A repos.yml that still carries them opens
+ * the list as if they were not written — not even their type is checked — and
+ * gets one line saying so, like `defaults.ui: classic` above. They stay out
+ * of the unknown-key warnings so that one line is the only one.
+ */
+const GONE_GROUP_KEYS = new Set(["launch", "lead"]);
+/** The same, under `defaults:` (written without the prefix, as it is read). */
+const GONE_DEFAULT_KEYS = new Set(["groups_dir"]);
 
 const TEMPLATE_REPOS_YML = `# Claude Code Station — Repository Definitions
 # https://github.com/indigo-gr/claude-code-station
@@ -324,7 +337,7 @@ function containsItself(value: unknown, path: Set<object> = new Set()): boolean 
 }
 
 /**
- * A repo-entry flag (disabled, launch, lead, scan): absent means the default,
+ * A repo-entry flag (disabled, scan, pin): absent means the default,
  * anything but a YAML true/false is an error. Boolean() would read a quoted
  * "false" as true and flip the flag without a word.
  */
@@ -354,7 +367,7 @@ function warnUnknownKeys(
   sink: WarningSink,
 ): void {
   for (const key of Object.keys(obj)) {
-    if (!known.has(key)) {
+    if (!known.has(key) && !GONE_GROUP_KEYS.has(key) && !GONE_DEFAULT_KEYS.has(key)) {
       sink({
         code: "unknown_key",
         message: t("cfg_unknown_key", { key, where: context }),
@@ -431,20 +444,6 @@ function resolveRepoEntry(
   }
 
   const disabled = readBoolean(raw, "disabled", false, index, reposYmlPath);
-
-  // launch — `launch: false` makes the entry a display-only group header:
-  // listed, with the repos inside its path nested under it, but never
-  // launched.
-  const launch = readBoolean(raw, "launch", true, index, reposYmlPath);
-  // A header exists to hold its children, which nest by path — without one
-  // it would have nothing under it (command/cwd, by contrast, go unused).
-  if (!launch && raw.path === undefined) {
-    throw new ConfigError(
-      t("cfg_path_required_group", { file: reposYmlPath, where: `repos[${index}].path` }),
-      "entry_invalid",
-      index,
-    );
-  }
 
   // path
   let resolvedPath = "";
@@ -539,10 +538,6 @@ function resolveRepoEntry(
     label = raw.label;
   }
 
-  // lead — the entry that leads its group (a director, a coordinator): listed
-  // first among its siblings, and marked 👑 in the list.
-  const lead = readBoolean(raw, "lead", false, index, reposYmlPath);
-
   // tags
   let tags: string[] = [];
   if (raw.tags !== undefined) {
@@ -558,6 +553,10 @@ function resolveRepoEntry(
 
   // scan
   const scan = readBoolean(raw, "scan", true, index, reposYmlPath);
+
+  // pin — listed above the heading, before every other row, in the order
+  // repos.yml writes them (the list, not this loader, keeps that order).
+  const pin = readBoolean(raw, "pin", false, index, reposYmlPath);
 
   // icon — a blank `icon:` (YAML null) means unset, so the default shows.
   const icon =
@@ -596,9 +595,8 @@ function resolveRepoEntry(
     disabled,
     scan,
     icon,
-    launch,
     label,
-    lead,
+    pin,
     custom,
     configHash: hashEntry(raw),
   };
@@ -738,12 +736,36 @@ export function parseConfigSource(
     );
   }
 
+  // The group mechanism's keys (GONE_GROUP_KEYS, GONE_DEFAULT_KEYS): one
+  // line for all of them together, and nothing reads them after this.
+  const goneKeys: string[] = [];
+  if (isPlainObject(parsed.defaults)) {
+    for (const key of GONE_DEFAULT_KEYS) {
+      if (key in parsed.defaults) goneKeys.push(`defaults.${key}`);
+    }
+  }
+  if (Array.isArray(parsed.repos)) {
+    for (const entry of parsed.repos) {
+      if (!isPlainObject(entry)) continue;
+      for (const key of GONE_GROUP_KEYS) {
+        if (key in entry && !goneKeys.includes(key)) goneKeys.push(key);
+      }
+    }
+  }
+  if (goneKeys.length > 0) {
+    sink({
+      code: "groups_gone",
+      message: t("cfg_groups_gone", { keys: goneKeys.join(" / ") }),
+    });
+  }
+
   // defaults
   let defaultsCommand: string | undefined;
   let defaultsTerminal: TerminalApp | null = null;
   let defaultsUpdateCheck = true;
+  let defaultsActionRow = true;
   let defaultsLanguage: LanguageSetting = "auto";
-  let defaultsGroupsDir: string | null = null;
+  const defaultsHideSessionsUnder: string[] = [];
   if (parsed.defaults !== undefined) {
     if (!isPlainObject(parsed.defaults)) {
       throw new ConfigError(
@@ -814,30 +836,48 @@ export function parseConfigSource(
       }
       defaultsUpdateCheck = defaults.update_check;
     }
-    // groups_dir — a folder of group definition files other tools keep
-    // (ccs-groups.ts). Held to the same rules as a repo `path`: under $HOME,
-    // no shell metacharacters.
-    if (defaults.groups_dir !== undefined && defaults.groups_dir !== null) {
-      if (typeof defaults.groups_dir !== "string" || defaults.groups_dir === "") {
+    // action_row — true or false only, like update_check. bin/ccs reads the
+    // same line itself (no Node at start).
+    if (defaults.action_row !== undefined && defaults.action_row !== null) {
+      if (typeof defaults.action_row !== "boolean") {
         throw new ConfigError(
-          t("cfg_groups_dir", { file: paths.reposYml }),
+          t("cfg_must_be_bool", { file: paths.reposYml, where: "defaults.action_row", got: JSON.stringify(defaults.action_row) }),
           "defaults_invalid",
         );
       }
-      const dir = resolve(expandPath(defaults.groups_dir));
-      if (!isUnderHome(dir)) {
+      defaultsActionRow = defaults.action_row;
+    }
+    // hide_sessions_under — folders whose past conversations the list leaves
+    // out (the conversations themselves are untouched). A list of paths only,
+    // each held to the same rules as a repo `path`: under $HOME, no shell
+    // metacharacters. A blank key (YAML null) and an empty list mean nothing
+    // is hidden.
+    if (defaults.hide_sessions_under !== undefined && defaults.hide_sessions_under !== null) {
+      if (
+        !Array.isArray(defaults.hide_sessions_under) ||
+        !defaults.hide_sessions_under.every((d) => typeof d === "string" && d !== "")
+      ) {
         throw new ConfigError(
-          t("cfg_outside_home", { file: paths.reposYml, where: "defaults.groups_dir", path: String(defaults.groups_dir) }),
-          "path_outside_home",
+          t("cfg_hide_sessions_under", { file: paths.reposYml }),
+          "defaults_invalid",
         );
       }
-      if (SHELL_METACHARS.test(dir)) {
-        throw new ConfigError(
-          t("cfg_metachars", { file: paths.reposYml, where: "defaults.groups_dir", got: JSON.stringify(defaults.groups_dir) }),
-          "path_unsafe",
-        );
+      for (const written of defaults.hide_sessions_under as string[]) {
+        const dir = resolve(expandPath(written));
+        if (!isUnderHome(dir)) {
+          throw new ConfigError(
+            t("cfg_outside_home", { file: paths.reposYml, where: "defaults.hide_sessions_under", path: written }),
+            "path_outside_home",
+          );
+        }
+        if (SHELL_METACHARS.test(dir)) {
+          throw new ConfigError(
+            t("cfg_metachars", { file: paths.reposYml, where: "defaults.hide_sessions_under", got: JSON.stringify(written) }),
+            "path_unsafe",
+          );
+        }
+        defaultsHideSessionsUnder.push(dir);
       }
-      defaultsGroupsDir = dir;
     }
   }
 
@@ -899,8 +939,9 @@ export function parseConfigSource(
     settings: {
       terminal: defaultsTerminal,
       updateCheck: defaultsUpdateCheck,
+      actionRow: defaultsActionRow,
       language: defaultsLanguage,
-      groupsDir: defaultsGroupsDir,
+      hideSessionsUnder: defaultsHideSessionsUnder,
     },
     repos,
   };

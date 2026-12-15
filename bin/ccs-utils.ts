@@ -9,6 +9,9 @@
  * expressed as explicit options, never as parallel implementations.
  */
 
+import { realpathSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { keyForDisplay, stripControlChars } from "./ccs-sanitize.ts";
 import { parseDbTime } from "./ccs-time.ts";
 import { t as tr } from "./ccs-i18n.ts";
@@ -79,6 +82,102 @@ export function repoDisplayName(r: { name: string; label?: string | null }): str
 export function isUnderPath(child: string, parent: string): boolean {
   if (!parent) return false;
   return child.startsWith(parent.endsWith("/") ? parent : parent + "/");
+}
+
+// ---------------------------------------------------------------------------
+// Which past conversations the list offers
+// ---------------------------------------------------------------------------
+//
+// A conversation is listed only when picking it opens it: its folder must be
+// there, inside $HOME (what bin/ccs accepts after the pick), and outside every
+// folder `defaults.hide_sessions_under` names. The conversation's own file and
+// its cache row are left alone, so a folder that comes back is listed again at
+// the next launch. One decision, used by the list and by `ccs sessions --json`.
+
+/** What sessionShown() needs; make it with sessionGate(). */
+export interface SessionGate {
+  home: string;
+  /** $HOME through realpath (macOS /var -> /private/var and the like). */
+  homeReal: string;
+  /** defaults.hide_sessions_under, `~` expanded and resolved. */
+  hideUnder: string[];
+  /** The same folders through realpath, where they exist. */
+  hideUnderReal: string[];
+  /** statSync by folder, asked once per folder (a list repeats cwds). */
+  isDir: (dir: string) => boolean;
+}
+
+export function sessionGate(home: string, hideUnder: readonly string[]): SessionGate {
+  const seen = new Map<string, boolean>();
+  const hide = hideUnder.map((d) => resolve(d));
+  const real: string[] = [];
+  for (const d of hide) {
+    try {
+      const r = realpathSync(d);
+      if (r !== d) real.push(r);
+    } catch {
+      // absent folder: the written path above is all there is to compare
+    }
+  }
+  let homeReal = home;
+  try {
+    homeReal = realpathSync(home);
+  } catch {
+    // home unresolvable (exotic FS): the written path is all there is
+  }
+  return {
+    home,
+    homeReal,
+    hideUnder: hide,
+    hideUnderReal: real,
+    isDir: (dir) => {
+      const known = seen.get(dir);
+      if (known !== undefined) return known;
+      let ok = false;
+      try {
+        ok = statSync(dir).isDirectory();
+      } catch {
+        ok = false;
+      }
+      seen.set(dir, ok);
+      return ok;
+    },
+  };
+}
+
+/** `child` is `dir` itself or sits inside it (path-segment aware). */
+function atOrUnder(child: string, dir: string): boolean {
+  if (!dir) return false;
+  return child === dir || isUnderPath(child, dir);
+}
+
+/**
+ * True when the conversation in `cwd` is offered in the list. False when the
+ * folder is not written, is gone (or is not a folder), sits outside $HOME, or
+ * sits in a folder `defaults.hide_sessions_under` names — compared both as
+ * written and through realpath, so a link into a hidden folder is hidden too.
+ */
+export function sessionShown(cwd: string | null | undefined, gate: SessionGate): boolean {
+  if (!cwd) return false;
+  const path = resolve(cwd);
+  if (!gate.isDir(path)) return false;
+  if (gate.hideUnder.some((d) => atOrUnder(path, d))) return false;
+  const underHome = atOrUnder(path, gate.home);
+  // realpath only when the answer can still change: the folder is not inside
+  // $HOME as written (a home reached through a link — macOS /var ->
+  // /private/var — is the same folder, and its conversations must stay), or a
+  // hidden folder is itself a link. Otherwise no extra call per row.
+  if (!underHome || gate.hideUnderReal.length > 0) {
+    let real = path;
+    try {
+      real = realpathSync(path);
+    } catch {
+      // gone between the stat above and here: treated as the written path
+    }
+    if (!underHome && !atOrUnder(real, gate.homeReal)) return false;
+    if (gate.hideUnderReal.some((d) => atOrUnder(real, d))) return false;
+  }
+  return true;
 }
 
 /**

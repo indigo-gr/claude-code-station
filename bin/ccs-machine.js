@@ -30,7 +30,7 @@ import { t } from "./ccs-i18n.js";
 // Shapes
 // ---------------------------------------------------------------------------
 /** The machine interface's own version: minor = additions, major = breaks. */
-export const SCHEMA_VERSION = "1.0.0";
+export const SCHEMA_VERSION = "2.0.0";
 export const PRODUCT_ID = "ccs";
 /** The package whose package.json may name the version (as bin/ccs reads it). */
 const CCS_PACKAGE = "@indigo-gr/claude-code-station";
@@ -79,7 +79,6 @@ export const CLI_CODE_STATUS = {
     key_not_settable: "rejected",
     last_entry: "rejected",
     flow_style_repos: "rejected",
-    not_launchable: "rejected",
     repo_disabled: "rejected",
     session_cwd_unknown: "rejected",
     command_unsafe: "rejected",

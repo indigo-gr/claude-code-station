@@ -14,7 +14,7 @@ import { mkdirSync, chmodSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { t } from "./ccs-i18n.ts";
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 7;
 
 export interface DbHandle {
   db: Database.Database;
@@ -38,12 +38,15 @@ export interface RepoRow {
   icon: string;
   disabled: 0 | 1;
   scan_enabled: 0 | 1;
-  /** schema v3: 0 = display-only group header (repos.yml `launch: false`). */
-  launch: 0 | 1;
   /** schema v3: repos.yml `label` ("" = display `name`). */
   label: string;
-  /** schema v4: 1 = the group's lead (repos.yml `lead: true`) — listed first among its siblings. */
-  lead: 0 | 1;
+  /**
+   * schema v7: 0 = an ordinary row; otherwise repos.yml `pin: true`, and the
+   * number is where the entry comes in repos.yml (1 = first), so the list can
+   * put the pinned rows on top in the order the file writes them. One column
+   * for both, because a pinned row is only ever shown in that order.
+   */
+  pin: number;
   custom_json: string;
   config_hash: string;
   created_at: string;
@@ -167,24 +170,52 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 `;
 
-// v3: repos.yml `launch` / `label` (display-only group headers and display
-// names). Plain ADD COLUMN with defaults, so older ccs builds keep working
-// against a v3 cache: their INSERTs name explicit columns (the new ones take
-// the defaults) and their SELECTs name explicit columns (the new ones are
-// never read). The other direction — a v3 reader (ccs-list/ccs-preview,
+// v3: `launch` (gone again in v6) and repos.yml `label` (display names).
+// Plain ADD COLUMN with defaults, so older ccs builds keep working against a
+// v3 cache: their INSERTs name explicit columns (the new ones take the
+// defaults) and their SELECTs name explicit columns (the new ones are never
+// read). The other direction — a v3 reader (ccs-list/ccs-preview,
 // readonly+skipMigrate) meeting a not-yet-migrated v2 cache — goes through
-// reposV3Columns().
+// reposAddedColumns(). The two migrations stay as they were written: a cache
+// older than v3 is brought up through them, then v6 takes `launch` away.
 const MIGRATION_V3 = `
 ALTER TABLE repos ADD COLUMN launch INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE repos ADD COLUMN label  TEXT    NOT NULL DEFAULT '';
 `;
 
-// v4: repos.yml `lead` (the group's lead entry, listed first among its
-// siblings). Same plain ADD COLUMN pattern as v3: older builds keep working
-// against a v4 cache, and readonly readers meeting a v3 cache get the default
-// through reposV3Columns().
+// v4: `lead` (gone again in v6). Same plain ADD COLUMN pattern as v3.
 const MIGRATION_V4 = `
 ALTER TABLE repos ADD COLUMN lead INTEGER NOT NULL DEFAULT 0;
+`;
+
+// v5: sessions.scan_state — where the last scan stopped reading a session
+// file and what reading on needs (ccs-scan-sessions.ts ScanState, JSON).
+// NULL reads the file from the top. Same plain ADD COLUMN pattern: older
+// builds never read it, and a row they update keeps a scan_state whose size
+// no longer matches jsonl_size, which the scan takes as NULL.
+const MIGRATION_V5 = `
+ALTER TABLE sessions ADD COLUMN scan_state TEXT;
+`;
+
+// v6: the group mechanism is gone, so `repos.launch` (v3) and `repos.lead`
+// (v4) go with it, and the groups the scan had matched (`logical_groups`)
+// leave the meta table. Unlike v3-v5 this one takes columns away, so an
+// older ccs (0.6.0 and before), whose SELECTs and INSERTs name them, stops
+// on a cache this ccs has migrated; deleting the cache
+// (`rm ~/.cache/ccs/state.db`) lets that ccs build its own again.
+const MIGRATION_V6 = `
+ALTER TABLE repos DROP COLUMN launch;
+ALTER TABLE repos DROP COLUMN lead;
+DELETE FROM meta WHERE key = 'logical_groups';
+`;
+
+// v7: repos.yml `pin` — the rows the list puts above the heading, in the
+// order repos.yml writes them (0 = not pinned, 1 = the file's first entry).
+// Plain ADD COLUMN with a default, so an older ccs keeps working against a
+// v7 cache, and a reader meeting an older cache gets the default through
+// reposAddedColumns().
+const MIGRATION_V7 = `
+ALTER TABLE repos ADD COLUMN pin INTEGER NOT NULL DEFAULT 0;
 `;
 
 const migrations: Migration[] = [
@@ -192,6 +223,9 @@ const migrations: Migration[] = [
   { version: 2, up: MIGRATION_V2 },
   { version: 3, up: MIGRATION_V3 },
   { version: 4, up: MIGRATION_V4 },
+  { version: 5, up: MIGRATION_V5 },
+  { version: 6, up: MIGRATION_V6 },
+  { version: 7, up: MIGRATION_V7 },
 ];
 
 // ---------------------------------------------------------------------------
@@ -319,10 +353,10 @@ export function openDb(
 // Repo helpers (used by ccs-scan.ts to sync repos.yml -> DB)
 // ---------------------------------------------------------------------------
 
-// launch/label (schema v3) and lead (v4) are optional and default to a plain
-// launchable entry, matching the column defaults.
-type RepoInsert = Omit<RepoRow, "created_at" | "updated_at" | "launch" | "label" | "lead"> &
-  Partial<Pick<RepoRow, "launch" | "label" | "lead">>;
+// label (schema v3) and pin (v7) are optional and default to "" and 0,
+// matching the columns.
+type RepoInsert = Omit<RepoRow, "created_at" | "updated_at" | "label" | "pin"> &
+  Partial<Pick<RepoRow, "label" | "pin">>;
 
 export function upsertRepo(db: Database.Database, row: RepoInsert): void {
   // Update updated_at only when config_hash changes; created_at is preserved
@@ -330,11 +364,11 @@ export function upsertRepo(db: Database.Database, row: RepoInsert): void {
   const stmt = db.prepare(`
     INSERT INTO repos (
       name, path, description, command, cwd, tags_json, icon,
-      disabled, scan_enabled, launch, label, lead, custom_json, config_hash,
+      disabled, scan_enabled, label, pin, custom_json, config_hash,
       created_at, updated_at
     ) VALUES (
       @name, @path, @description, @command, @cwd, @tags_json, @icon,
-      @disabled, @scan_enabled, @launch, @label, @lead, @custom_json, @config_hash,
+      @disabled, @scan_enabled, @label, @pin, @custom_json, @config_hash,
       datetime('now'), datetime('now')
     )
     ON CONFLICT(name) DO UPDATE SET
@@ -346,9 +380,8 @@ export function upsertRepo(db: Database.Database, row: RepoInsert): void {
       icon         = excluded.icon,
       disabled     = excluded.disabled,
       scan_enabled = excluded.scan_enabled,
-      launch       = excluded.launch,
       label        = excluded.label,
-      lead         = excluded.lead,
+      pin          = excluded.pin,
       custom_json  = excluded.custom_json,
       config_hash  = excluded.config_hash,
       updated_at   = CASE
@@ -357,14 +390,14 @@ export function upsertRepo(db: Database.Database, row: RepoInsert): void {
         ELSE repos.updated_at
       END
   `);
-  stmt.run({ ...row, launch: row.launch ?? 1, label: row.label ?? "", lead: row.lead ?? 0 });
+  stmt.run({ ...row, label: row.label ?? "", pin: row.pin ?? 0 });
 }
 
 export function getAllRepos(db: Database.Database): RepoRow[] {
   return db
     .prepare(
       `SELECT name, path, description, command, cwd, tags_json, icon,
-              disabled, scan_enabled, launch, label, lead, custom_json, config_hash,
+              disabled, scan_enabled, label, pin, custom_json, config_hash,
               created_at, updated_at
        FROM repos
        ORDER BY name`,
@@ -373,25 +406,24 @@ export function getAllRepos(db: Database.Database): RepoRow[] {
 }
 
 /**
- * SELECT-list fragment for the repos columns added after v2 — `launch, label`
- * (v3) and `lead` (v4) — qualified with `alias` when given.
+ * SELECT-list fragment for the repos columns added after v2 that are still
+ * read — `label` (v3) and `pin` (v7) — qualified with `alias` when given.
  *
  * ccs-list and ccs-preview open the DB readonly+skipMigrate, so they can meet
- * a v2 cache that predates migration v3 (`ccs --no-scan` right after an
- * upgrade, or a pre-scan that failed). There the columns are synthesized with
- * their defaults, and every repo renders exactly as it did on v2: launchable,
- * no label. Same degrade-don't-crash rule as getMeta() for the v2 meta table.
+ * an older cache (`ccs --no-scan` right after an upgrade, or a pre-scan that
+ * failed). There a column is synthesized with its default, and every repo
+ * renders as it did then: no label, not pinned. Same degrade-don't-crash rule
+ * as getMeta() for the v2 meta table.
  */
-export function reposV3Columns(db: Database.Database, alias = ""): string {
+export function reposAddedColumns(db: Database.Database, alias = ""): string {
   const have = new Set(
     (db.prepare(`PRAGMA table_info(repos)`).all() as Array<{ name: string }>)
       .map((c) => c.name),
   );
   const q = alias ? `${alias}.` : "";
   return [
-    have.has("launch") ? `${q}launch` : `1 AS launch`,
     have.has("label") ? `${q}label` : `'' AS label`,
-    have.has("lead") ? `${q}lead` : `0 AS lead`,
+    have.has("pin") ? `${q}pin` : `0 AS pin`,
   ].join(", ");
 }
 

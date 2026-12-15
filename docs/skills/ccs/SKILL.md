@@ -1,6 +1,6 @@
 ---
 name: ccs
-description: Use ccs (Claude Code Station), the fzf launcher that lists your projects and past Claude Code sessions in one picker. Use when the user asks how to set up, open, resume or troubleshoot ccs, or asks to register a project in ccs, rename or describe an entry, group projects, or add integration fields (Plane, Slack, GitHub, Notion, Linear, Attio, Figma) to ~/.config/ccs/repos.yml. Triggers include "ccs", "Claude Code Station", "repos.yml", 「ccs に登録」「ccs の使い方」「プロジェクトを足して」.
+description: Use ccs (Claude Code Station), the fzf launcher that lists your projects and past Claude Code sessions in one picker. Use when the user asks how to set up, open, resume or troubleshoot ccs, or asks to register a project in ccs, rename or describe an entry, nest one project under another, or add integration fields (Plane, Slack, GitHub, Notion, Linear, Attio, Figma) to ~/.config/ccs/repos.yml. Triggers include "ccs", "Claude Code Station", "repos.yml", 「ccs に登録」「ccs の使い方」「プロジェクトを足して」.
 ---
 
 # ccs (Claude Code Station)
@@ -60,7 +60,7 @@ Each write takes a lock, keeps the previous text in `repos.yml.bak`, keeps comme
 
 ## Editing repos.yml by hand
 
-Commands cannot set `path` changes, `command`, `icon`, `tags`, `launch`, `lead`, `disabled`, `scan` or `custom`. For those, edit the file. Read it first, change only what was asked, and keep the user's comments and order.
+Commands cannot set `path` changes, `command`, `icon`, `tags`, `disabled`, `scan`, `pin` or `custom`. For those, edit the file. Read it first, change only what was asked, and keep the user's comments and order.
 
 Shape:
 
@@ -86,15 +86,19 @@ Rules ccs enforces (breaking one stops ccs with a message naming the key):
 - `version` is the integer `1`.
 - `name` is required, unique, with no shell metacharacters (`` ;&|<>$`"'\ ``) or control characters. Use `label` for a display name that needs those or repeats another entry's.
 - `path` and `cwd` start with `~/` or are full paths under `$HOME`. Write `~/` for `$HOME` itself (a bare `~` is YAML null). No shell metacharacters.
-- `launch`, `lead`, `disabled`, `scan` take bare `true` / `false`. A quoted `"false"` is an error.
+- `disabled`, `scan` and `pin` take bare `true` / `false`. A quoted `"false"` is an error.
 - `tags` is a list of strings. `description`, `icon`, `label` are strings.
 - `command` overrides the launch command for that entry; no shell metacharacters. Precedence: `repos[].command` > `defaults.command` > `CCS_CMD` > `claude`.
 
-Grouping:
+Which past conversations the list offers:
 
-- An entry whose `path` is inside another entry's `path` is listed under it automatically.
-- `launch: false` makes a display-only header (Enter does nothing; `path` required). Its children nest under it by `path`.
-- `lead: true` puts the entry first among its siblings (shown with 👑).
+- Only the ones that open: the folder has to be there, inside `$HOME`, and outside every folder `defaults.hide_sessions_under` lists (`hide_sessions_under: [~/clones]` under `defaults:`; paths under `$HOME`, `~` expanded, written as a list). Nothing is deleted, so a folder that comes back is listed again.
+
+Pinned rows and nesting:
+
+- `pin: true` lists the entry above the Projects heading, before every other row, in the order `repos.yml` writes them (no heading of its own; it is neither a parent nor a child in the nesting). Use it for an entry that starts Claude Code outside a project.
+- An entry whose `path` is inside another entry's `path` is listed under it automatically, indented, with the outer entry's name after its description (dim), so typing that name narrows the list to it, the entries inside it and their conversations.
+- `launch`, `lead` and `defaults.groups_dir` (the group mechanism) were removed in v0.7.1. An entry that still carries them opens like any other, with one line saying they are ignored.
 
 Integration fields go under `custom` only — never as new keys at the top of an item. Known keys get a badge: `plane_project_id` (with optional `plane_url`), `attio_workspace`, `notion_db`, `linear_team`, `slack_channel`, `github_repo` (`owner/repo`), `figma_file`. Any other key is shown under "Other". Store IDs and URLs only; never put API keys, tokens or passwords in `repos.yml`. `custom` is limited to 64,000 characters of JSON.
 

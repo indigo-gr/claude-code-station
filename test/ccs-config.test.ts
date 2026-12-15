@@ -852,10 +852,10 @@ repos:
 });
 
 // ---------------------------------------------------------------------------
-// launch / label (group headers and display names)
+// label (display names)
 // ---------------------------------------------------------------------------
 
-describe("loadConfig() — launch / label", () => {
+describe("loadConfig() — label", () => {
   let restore: (() => void) | null = null;
   let sb: Sandbox | null = null;
   let warnings: string[] = [];
@@ -889,72 +889,20 @@ describe("loadConfig() — launch / label", () => {
     sb = null;
   });
 
-  test("defaults: launch true, label empty; no unknown-key warning for either key", async () => {
+  test("defaults: label empty; no unknown-key warning for the key", async () => {
     const { loadConfig } = await load(`  - name: plain
     path: $HOME/studio
   - name: keyed
     path: $HOME/studio/web
-    launch: true
     label: Web team
 `);
     const cfg = loadConfig();
-    assert.equal(cfg.repos[0].launch, true);
     assert.equal(cfg.repos[0].label, "");
-    assert.equal(cfg.repos[1].launch, true);
     assert.equal(cfg.repos[1].label, "Web team");
     assert.ok(
       !warnings.some((w) => /unknown key/.test(w)),
-      `launch/label must be known keys: ${warnings.join(" | ")}`,
+      `label must be a known key: ${warnings.join(" | ")}`,
     );
-  });
-
-  test("launch: false makes a header; its path still resolves like any other entry", async () => {
-    const { loadConfig } = await load(`  - name: Studio
-    path: $HOME/studio
-    launch: false
-    icon: "🎬"
-  - name: Studio-web
-    path: $HOME/studio/web
-    label: Web team
-`);
-    const cfg = loadConfig();
-    const [hdr, child] = cfg.repos;
-    assert.equal(hdr.launch, false);
-    assert.equal(hdr.path, join(sb!.home, "studio"));
-    assert.equal(child.launch, true);
-  });
-
-  test("launch: false still warns on a missing path, like any other entry", async () => {
-    const { loadConfig } = await load(`  - name: Ghost
-    path: $HOME/no-such-dir
-    launch: false
-`);
-    const cfg = loadConfig();
-    assert.equal(cfg.repos[0].launch, false);
-    assert.ok(warnings.some((w) => /path not found/.test(w)), warnings.join(" | "));
-  });
-
-  test("launch must be a real boolean — a quoted \"false\" is rejected, not coerced to true", async () => {
-    const { loadConfig, ConfigError } = await load(`  - name: Studio
-    path: $HOME/studio
-    launch: "false"
-`);
-    assert.throws(() => loadConfig(), (e: unknown) => {
-      assert.ok(e instanceof ConfigError);
-      assert.match((e as Error).message, /repos\[0\]\.launch must be true or false/);
-      return true;
-    });
-  });
-
-  test("launch: false without a path is rejected (a header nests its children by path)", async () => {
-    const { loadConfig, ConfigError } = await load(`  - name: Floating
-    launch: false
-`);
-    assert.throws(() => loadConfig(), (e: unknown) => {
-      assert.ok(e instanceof ConfigError);
-      assert.match((e as Error).message, /repos\[0\]\.path is required when launch is false/);
-      return true;
-    });
   });
 
   test("label must be a string; a blank `label:` (YAML null) means unset", async () => {
@@ -989,7 +937,6 @@ describe("loadConfig() — launch / label", () => {
   test("name stays unique even when two entries share a label", async () => {
     const { loadConfig } = await load(`  - name: Studio
     path: $HOME/studio
-    launch: false
   - name: Studio-hq
     path: $HOME/studio/web
     label: Studio
@@ -1195,32 +1142,134 @@ describe("loadConfig() — defaults.language", () => {
   });
 });
 
-describe("loadConfig() — lead", () => {
-  async function load(yml: (home: string) => string) {
+// ---------------------------------------------------------------------------
+// The group mechanism's keys, gone since v0.7.1 (defaults.groups_dir, and
+// launch / lead in an entry): read as if they were not written, with one line
+// saying so — not even their type is looked at.
+// ---------------------------------------------------------------------------
+
+describe("loadConfig() — the group keys are gone", () => {
+  type Mod = Awaited<ReturnType<typeof freshImport>>;
+  async function load(yml: (home: string) => string, lang: "ja" | "en" = "en") {
     const sb = await makeSandbox();
-    const restore = applyEnv({ HOME: sb.home, XDG_CONFIG_HOME: sb.xdgConfig, XDG_CACHE_HOME: sb.xdgCache });
+    const restore = applyEnv({
+      HOME: sb.home,
+      XDG_CONFIG_HOME: sb.xdgConfig,
+      XDG_CACHE_HOME: sb.xdgCache,
+      CCS_LANG_RESOLVED: lang,
+    });
     try {
       await writeYml(sb.reposYml, yml(sb.home));
-      const { loadConfig, ConfigError } = await freshImport();
-      try {
-        return { cfg: loadConfig(), err: null as Error | null, ConfigError };
-      } catch (e) {
-        return { cfg: null, err: e as Error, ConfigError };
-      }
+      const { loadConfig } = (await freshImport()) as Mod;
+      const warnings: { code: string; message: string }[] = [];
+      const cfg = loadConfig({ sink: (w) => warnings.push(w) });
+      return { cfg, warnings };
     } finally {
       restore();
       await sb.cleanup();
     }
   }
 
-  test("defaults to false; true is kept", async () => {
-    const { cfg } = await load((h) => `version: 1\nrepos:\n  - name: a\n    path: ${h}\n  - name: b\n    path: ${h}\n    lead: true\n`);
-    assert.deepEqual(cfg!.repos.map((r) => r.lead), [false, true]);
+  const GONE_EN =
+    "[ccs] defaults.groups_dir / launch / lead: groups were removed in v0.7.1 (ignored; every entry opens as a project)";
+
+  test("all three together: one line, and every entry opens as a project", async () => {
+    const { cfg, warnings } = await load((home) =>
+      `version: 1\ndefaults:\n  groups_dir: ~/groups\n` +
+      `repos:\n  - name: Studio\n    path: ${home}\n    launch: false\n` +
+      `  - name: Studio-web\n    path: ${home}\n    lead: true\n`
+    );
+    assert.deepEqual(warnings, [{ code: "groups_gone", message: GONE_EN }], JSON.stringify(warnings));
+    assert.deepEqual(cfg.repos.map((r) => r.name), ["Studio", "Studio-web"]);
+    // The entry that used to be a heading is an ordinary project now, and
+    // nothing of the group mechanism is left on it.
+    for (const entry of cfg.repos) {
+      assert.ok(!("launch" in entry), `launch is gone: ${JSON.stringify(entry)}`);
+      assert.ok(!("lead" in entry), `lead is gone: ${JSON.stringify(entry)}`);
+      assert.equal(entry.disabled, false);
+    }
+    assert.ok(!("groups_dir" in cfg.defaults), JSON.stringify(cfg.defaults));
   });
 
-  test("must be a real boolean", async () => {
-    const { err, ConfigError } = await load((h) => `version: 1\nrepos:\n  - name: a\n    path: ${h}\n    lead: "true"\n`);
-    assert.ok(err instanceof ConfigError);
-    assert.match(err!.message, /repos\[0\]\.lead must be true or false/);
+  test("values of the wrong type are not checked either: still one line, still opens", async () => {
+    const { cfg, warnings } = await load((home) =>
+      `version: 1\ndefaults:\n  groups_dir: 5\n` +
+      `repos:\n  - name: Studio\n    path: ${home}\n    launch: "no"\n    lead: []\n`
+    );
+    assert.deepEqual(warnings, [{ code: "groups_gone", message: GONE_EN }], JSON.stringify(warnings));
+    assert.deepEqual(cfg.repos.map((r) => r.name), ["Studio"]);
+  });
+
+  test("the line is in the run's language, and comes once however many entries carry a key", async () => {
+    const { warnings } = await load((home) =>
+      `version: 1\nrepos:\n  - name: a\n    path: ${home}\n    launch: false\n` +
+      `  - name: b\n    path: ${home}\n    launch: false\n    lead: true\n`,
+      "ja",
+    );
+    assert.deepEqual(
+      warnings,
+      [{
+        code: "groups_gone",
+        message: "[ccs] launch / lead: グループは v0.7.1 でなくなりました（使わずに続けます。どの項目も起動できる行になります）",
+      }],
+      JSON.stringify(warnings),
+    );
+  });
+
+  test("without them nothing is said (no unknown-key warning in their place)", async () => {
+    const { warnings } = await load((home) => `version: 1\nrepos:\n  - name: a\n    path: ${home}\n`);
+    assert.deepEqual(warnings, []);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// pin: the rows the list keeps above the heading (v0.7.1)
+// ---------------------------------------------------------------------------
+
+describe("loadConfig() — pin", () => {
+  type Mod = Awaited<ReturnType<typeof freshImport>>;
+  async function withPin<T>(entries: string, fn: (mod: Mod, home: string) => T): Promise<T> {
+    const sb = await makeSandbox();
+    const restore = applyEnv({
+      HOME: sb.home,
+      XDG_CONFIG_HOME: sb.xdgConfig,
+      XDG_CACHE_HOME: sb.xdgCache,
+      CCS_LANG_RESOLVED: "en",
+    });
+    try {
+      await writeYml(sb.reposYml, `version: 1\nrepos:\n${entries.replaceAll("<home>", sb.home)}`);
+      return fn((await freshImport()) as Mod, sb.home);
+    } finally {
+      restore();
+      await sb.cleanup();
+    }
+  }
+
+  test("absent means false; true is read; entries keep the order the file writes them", async () => {
+    await withPin(
+      `  - name: global\n    path: <home>\n    pin: true\n` +
+      `  - name: alpha\n    path: <home>\n` +
+      `  - name: second-pin\n    path: <home>\n    pin: true\n`,
+      ({ loadConfig }) => {
+        const cfg = loadConfig({ sink: () => {} });
+        assert.deepEqual(
+          cfg.repos.map((r) => [r.name, r.pin]),
+          [["global", true], ["alpha", false], ["second-pin", true]],
+        );
+      },
+    );
+  });
+
+  test("a quoted string (or any other non-boolean) stops the load", async () => {
+    for (const [written, shown] of [['"true"', '"true"'], ["'no'", '"no"'], ["1", "1"], ["[true]", "[true]"]]) {
+      await withPin(`  - name: a\n    path: <home>\n    pin: ${written}\n`, ({ loadConfig, ConfigError, getPaths }) => {
+        assert.throws(() => loadConfig({ sink: () => {} }), (e: unknown) => {
+          assert.ok(e instanceof ConfigError, String(e));
+          assert.equal((e as Error).message, `${getPaths().reposYml}: repos[0].pin must be true or false (got ${shown})`);
+          assert.equal((e as InstanceType<typeof ConfigError>).code, "entry_invalid");
+          return true;
+        }, written);
+      });
+    }
   });
 });

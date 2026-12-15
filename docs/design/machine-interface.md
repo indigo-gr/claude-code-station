@@ -61,7 +61,7 @@ v0.6.0 は Node の下限・fzf の下限・起動の形を変えるので、tag
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "product_id": "ccs",
   "product_version": "0.5.0",
   "command": "list",
@@ -156,7 +156,6 @@ ccs のどの口も同じ表を使う。
 | `key_not_settable` | rejected | `config set` で変えられないキー |
 | `last_entry` | rejected | 最後の 1 件は外せない（`repos` は 1 件以上） |
 | `flow_style_repos` | rejected | `repos:` が 1 行の形（`[…]`）なので書き足さない（`repo add`・`ccs init --auto-discover`） |
-| `not_launchable` | rejected | 起動しない見出し（`launch: false`） |
 | `repo_disabled` | rejected | `disabled: true` の項目 |
 | `session_cwd_unknown` | rejected | 会話の作業フォルダが分からない・検査に落ちた |
 | `command_unsafe` | rejected | 起動コマンドが記号の検査に落ちた |
@@ -228,7 +227,7 @@ ccs のどの口も同じ表を使う。
 
 **引数**: `--json` だけ。ほかは 2（`usage`・語彙 `ccs.cli` の `unknown_option`）。Ctrl-C で止めた時は 130（`interrupted`・語彙 `ccs.cli` の `interrupted`）。どちらも `bin/ccs` が答え、`--json` なら外側と `installed`・`running` だけを出す（`checks` は出さない）。
 
-**2 段階で動く**: Node が ccs の部品（`.ts`・`.js`）を読めない時（上のフォルダの `package.json` が壊れている・Node が無い）にも答えるため、`bin/ccs`（bash）が先に段階 1 を確かめ、段階 2（`bin/ccs-doctor.ts`・出したパッケージでは `.js`）を走らせる。段階 2 が JSON を返さなかった時は、bash が段階 1 の結果と `modules` の検査だけで JSON を組んで出す（値は語と数とバージョンと時刻だけなので、bash の `printf` で組める。バージョンは `^[0-9A-Za-z.+-]{1,32}$` に合わない時 `null`。時刻は `date -u +%Y-%m-%dT%H:%M:%SZ` で秒まで）。bash が組む答えも `checks` は 11 個全部を表の順に出し、段階 2 の検査（`sqlite`・`config`・`config_layout`・`cache`・`terminal`・`groups_dir`）は `skipped`・`blocked` にする。`modules` は、段階 1 の `node` が `ok` でなく段階 2 を走らせなかった時は `skipped`・`blocked`、時間切れは `unknown`・`check_timeout`、Node の読み込みの失敗が分かれば `fail`（下の表の語）、ほかは `unknown`・`check_crashed`。
+**2 段階で動く**: Node が ccs の部品（`.ts`・`.js`）を読めない時（上のフォルダの `package.json` が壊れている・Node が無い）にも答えるため、`bin/ccs`（bash）が先に段階 1 を確かめ、段階 2（`bin/ccs-doctor.ts`・出したパッケージでは `.js`）を走らせる。段階 2 が JSON を返さなかった時は、bash が段階 1 の結果と `modules` の検査だけで JSON を組んで出す（値は語と数とバージョンと時刻だけなので、bash の `printf` で組める。バージョンは `^[0-9A-Za-z.+-]{1,32}$` に合わない時 `null`。時刻は `date -u +%Y-%m-%dT%H:%M:%SZ` で秒まで）。bash が組む答えも `checks` は 10 個全部を表の順に出し、段階 2 の検査（`sqlite`・`config`・`config_layout`・`cache`・`terminal`）は `skipped`・`blocked` にする。`modules` は、段階 1 の `node` が `ok` でなく段階 2 を走らせなかった時は `skipped`・`blocked`、時間切れは `unknown`・`check_timeout`、Node の読み込みの失敗が分かれば `fail`（下の表の語）、ほかは `unknown`・`check_crashed`。
 
 **時間の上限**: 段階 1 の `node --version`・`fzf --version` は各 5 秒。段階 2 は全体で 20 秒（試験のために環境変数 `CCS_DOCTOR_TIMEOUT` で 1〜999 秒に変えられる・形の外れた値は無視して 20 秒）。切れたら、その検査を `unknown`・`check_timeout` にする（段階 2 は `modules` の検査）。
 
@@ -241,7 +240,7 @@ ccs のどの口も同じ表を使う。
 | `reasons` | 全体を決めた検査の `code`（語彙 `ccs.health`）。`ok` の時は `[{ "vocab": "ccs.health", "code": "ok" }]`。引数の誤りと中断の時だけ語彙 `ccs.cli`（上の「引数」） |
 | `checks` | `[{ "name", "status", "code" }]`（下の表の順）。検査によってバージョン・数を足す |
 | `platform` | `{ "os": "darwin" \| "linux" \| …, "arch": "arm64" \| "x64" \| … }` |
-| `settings` | `{ "ui", "update_check", "update_check_off_by", "language" }`（2.1 の注） |
+| `settings` | `{ "ui", "update_check", "update_check_off_by", "language", "action_row" }`（2.1 の注・`action_row` は v0.7.1〜） |
 
 **検査**（`checks[]` の順。`required` の検査の結果で全体が決まる。`code` は語彙 `ccs.health`）:
 
@@ -257,7 +256,6 @@ ccs のどの口も同じ表を使う。
 | `config_layout` | 2 | — | 行で読む道具にも読める書き方か（`repos-yml-schema.md` の「勧める書き方」）。`repos.yml` が無い時は `skipped`・`not_set`、`config` が `fail` の時は `skipped`・`blocked` | — | `flow_style_repos`・`name_path_not_direct` |
 | `cache` | 2 | — | `state.db` を読み取り専用で開け、スキーマのバージョンが分かる | — | `cache_missing`・`cache_open_failed`・`cache_schema_newer` |
 | `terminal` | 2 | — | `defaults.terminal` を決めていれば、その OS とアプリで使えるか（使えれば `ok`）。決めていなければ `skipped`・`not_set` | — | `terminal_unsupported_os`（macOS でない）・`terminal_app_missing` |
-| `groups_dir` | 2 | — | `defaults.groups_dir` を決めていれば、読めるか。`defaults.groups_dir` を作る（6 章の順 9）までは、いつも `skipped`・`not_set` | — | `groups_dir_missing`・`group_files_skipped` |
 
 `config` の `fail` の `code`（1.5 の `config_invalid` の `detail` と同じ一覧）: `config_not_readable`・`yaml_parse_error`・`not_a_mapping`・`unsupported_version`・`defaults_invalid`・`command_unsafe`・`repos_empty`・`entry_invalid`・`name_unsafe`・`duplicate_name`・`path_outside_home`・`path_unsafe`・`custom_too_large`。
 
@@ -280,7 +278,7 @@ ccs のどの口も同じ表を使う。
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "product_id": "ccs",
   "product_version": "0.5.0",
   "command": "doctor",
@@ -298,12 +296,11 @@ ccs のどの口も同じ表を使う。
     { "name": "claude", "status": "ok", "code": "ok" },
     { "name": "config", "status": "warn", "code": "paths_missing", "repos": 12, "disabled": 1, "paths_missing": 2, "unknown_keys": 0 },
     { "name": "config_layout", "status": "ok", "code": "ok" },
-    { "name": "cache", "status": "ok", "code": "ok", "schema": 4 },
-    { "name": "terminal", "status": "skipped", "code": "not_set" },
-    { "name": "groups_dir", "status": "skipped", "code": "not_set" }
+    { "name": "cache", "status": "ok", "code": "ok", "schema": 5 },
+    { "name": "terminal", "status": "skipped", "code": "not_set" }
   ],
   "platform": { "os": "darwin", "arch": "arm64" },
-  "settings": { "ui": "simple", "update_check": "off", "update_check_off_by": "env", "language": "ja" }
+  "settings": { "ui": "simple", "update_check": "off", "update_check_off_by": "env", "language": "ja", "action_row": "on" }
 }
 ```
 
@@ -311,7 +308,7 @@ ccs のどの口も同じ表を使う。
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "product_id": "ccs",
   "product_version": "0.5.0",
   "command": "doctor",
@@ -330,8 +327,7 @@ ccs のどの口も同じ表を使う。
     { "name": "config", "status": "skipped", "code": "blocked" },
     { "name": "config_layout", "status": "skipped", "code": "blocked" },
     { "name": "cache", "status": "skipped", "code": "blocked" },
-    { "name": "terminal", "status": "skipped", "code": "blocked" },
-    { "name": "groups_dir", "status": "skipped", "code": "blocked" }
+    { "name": "terminal", "status": "skipped", "code": "blocked" }
   ],
   "platform": { "os": "darwin", "arch": "arm64" }
 }
@@ -345,6 +341,7 @@ ccs のどの口も同じ表を使う。
 - `settings.ui` は v0.6.0 からいつも `simple`（見た目は 1 つだけ・名前は読む側のために残す。`defaults.ui: classic` と書いてあっても `simple`）
 - `settings.language` は決まった言語（`ja`・`en`・`i18n.md` の 2 の順）
 - `settings.update_check` は `on`・`off`。`update_check_off_by` は `env`（`CCS_NO_UPDATE_CHECK`）・`config`（`defaults.update_check: false`・4.4）・`null`。両方の時は `env`
+- `settings.action_row`（v0.7.1〜）は `on`・`off`。`off` は `repos.yml` に `defaults.action_row: false` と書いてある時だけ（書いていない・読めない時は `on`）。一覧の上の操作の行（設定・言語・ヘルプ）を出すか
 - bash が組む答え（段階 2 が答えない時）には `settings` が無い（上の例のとおり）
 
 ### 2.2 `ccs list --json [--with-paths]`
@@ -361,7 +358,7 @@ ccs のどの口も同じ表を使う。
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "product_id": "ccs",
   "product_version": "0.5.0",
   "command": "list",
@@ -372,11 +369,9 @@ ccs のどの口も同じ表を使う。
     {
       "name": "studio",
       "label": "Studio",
-      "description": "Example group",
+      "description": "Example project",
       "icon": "📁",
-      "kind": "group",
-      "launch": false,
-      "lead": false,
+      "pin": false,
       "disabled": false,
       "parent": null,
       "tags": [],
@@ -387,17 +382,12 @@ ccs のどの口も同じ表を使う。
       "label": "",
       "description": "Web front end",
       "icon": "🌐",
-      "kind": "repo",
-      "launch": true,
-      "lead": true,
+      "pin": false,
       "disabled": false,
       "parent": "studio",
       "tags": ["web"],
       "exists": true
     }
-  ],
-  "groups": [
-    { "id": "design-review", "label": "Design review", "kind": "logical", "members": ["studio-web"], "unregistered_members": 1 }
   ]
 }
 ```
@@ -405,12 +395,11 @@ ccs のどの口も同じ表を使う。
 | キー | 意味 |
 |---|---|
 | `repos[]` | `repos.yml` の並びのまま。`disabled: true` も入れる（`disabled` で分かる） |
-| `kind` | `repo`（起動する）か `group`（`launch: false` の見出し） |
 | `label` | `repos.yml` の `label`（無ければ `""`。表示名は `label` が空でなければ `label`、空なら `name`） |
-| `parent` | `path` で入れ子にした時の親の `name`（一覧のツリーと同じ `findParentRepo` の決まり・`disabled` の親は飛ばす）。無ければ `null` |
+| `pin` | `repos.yml` の `pin`（v0.7.1〜）。true の項目は一覧の一番上に、`repos.yml` に書いた順で出る（見出しなし・入れ子の親にも子にもならない） |
+| `parent` | `path` で入れ子にした時の親の `name`（一覧のツリーと同じ `findParentRepo` の決まり・`disabled` の親と `pin` の親は飛ばす）。無ければ `null` |
 | `exists` | `path` のフォルダが今あるか（パスそのものは出さない） |
-| `path` | `--with-paths` の時だけ。`~` を展開した絶対パス。`path` を書いていない項目（見出しなど）は `null` |
-| `groups[]` | `defaults.groups_dir` を決めている時だけ（5 章）。決めていなければ空の配列 |
+| `path` | `--with-paths` の時だけ。`~` を展開した絶対パス。`path` を書いていない項目は `null` |
 
 出さない物: `command`・`cwd`・`custom`・`scan`。
 
@@ -433,7 +422,7 @@ ccs のどの口も同じ表を使う。
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "product_id": "ccs",
   "command": "sessions",
   "status": "ok",
@@ -450,7 +439,8 @@ ccs のどの口も同じ表を使う。
       "more": 3
     }
   ],
-  "unmapped": 4
+  "unmapped": 4,
+  "hidden": 2
 }
 ```
 
@@ -465,9 +455,11 @@ ccs のどの口も同じ表を使う。
 | `more` | 上限で出さなかった数 |
 | `stale` | この呼び出しで走査が済まなかった時 `true`（上の「走査」） |
 | `unmapped` | どのプロジェクトにも当たらない会話の数（作業フォルダしか手がかりが無いので、中身は出さない）。`--project` の時も全体の数。キャッシュの UUID が UUID の形でない行は飛ばし、数えない |
+| `hidden` | 出さなかった会話の数（v0.7.1〜。下の「出さない会話」。`--project` の時はその project の分）。内訳の理由は出さない |
 
 - 題の決まり: 取り込みの時の `stripControlChars` と `maskSecrets` を通した `topic` を、出す時にもう一度 `stripControlChars` → `maskSecrets` → `stripControlChars` の 3 段に通し（改行・制御文字・向きを変える文字なし）、残りが空なら `null`。80 文字（コードポイント・サロゲートペアを割らない）で切って、切った時は末尾に `…`
-- `disabled: true` のプロジェクトの会話は出さない（数にも入れない）。`launch: false` の見出しに当たる会話は出す（再開は作業フォルダで起こすため）
+- `disabled: true` のプロジェクトの会話は出さない（数にも入れない）
+- **出さない会話**（v0.7.1〜・一覧と同じ判断 `ccs-utils.ts` の `sessionShown`）: 作業フォルダが書かれていない・そのフォルダが今無い（フォルダでない物も同じ）・`$HOME` の外・`defaults.hide_sessions_under` の下。一覧に出た行は選べば必ず開く、という形にするため。会話のファイルもキャッシュの行も消さないので、フォルダが戻れば次からまた出る。隠す場所の比べは、書いたままのパスと `realpath` の両方（`~/w` は `~/w-2` に当たらない）。フォルダの有無はこの呼び出しの時に見る（キャッシュに焼かない）。同じフォルダは 1 回だけ見る
 - 出さない物: 要約（`summary`）・作業フォルダ（`cwd`）・ブランチ・会話の数。`--with-titles` が無い時の題
 - 題を既定で出さない理由: 題は最初の依頼の文で、会話の中身と同じ扱い。画面に出す呼ぶ側だけが明示のフラグで受ける（受けた側は保存しない・ログに出さない・ほかの機械に送らない）
 
@@ -477,7 +469,7 @@ ccs のどの口も同じ表を使う。
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "product_id": "ccs",
   "command": "config get",
   "status": "ok",
@@ -487,21 +479,23 @@ ccs のどの口も同じ表を使う。
     "defaults.language": "auto",
     "defaults.terminal": "terminal",
     "defaults.update_check": true,
-    "defaults.groups_dir": { "set": false }
+    "defaults.action_row": true,
+    "defaults.hide_sessions_under": { "set": true, "count": 1 }
   },
   "allowed": {
     "defaults.ui": ["simple"],
     "defaults.language": ["auto", "ja", "en"],
     "defaults.terminal": ["terminal"],
-    "defaults.update_check": [true, false]
+    "defaults.update_check": [true, false],
+    "defaults.action_row": [true, false]
   }
 }
 ```
 
 - `--json` が無い時は、`settings` を 1 行に 1 つ `key = value` の形で標準出力に出す（人向け・約束の外）
 
-- 書いていないキーは既定の値（`defaults.ui` はいつも `simple`・`defaults.language` は `auto`・`defaults.terminal` は `null`・`defaults.update_check` は `true`）
-- `defaults.groups_dir` はパスなので `{ "set": true|false }` だけ。`--with-paths` の時は `"path"` を足す
+- 書いていないキーは既定の値（`defaults.ui` はいつも `simple`・`defaults.language` は `auto`・`defaults.terminal` は `null`・`defaults.update_check` は `true`・`defaults.action_row` は `true`・`defaults.hide_sessions_under` は `{ "set": false, "count": 0 }`）
+- `defaults.hide_sessions_under` はパスなので `{ "set": true|false, "count": <数> }` だけ。`--with-paths` の時は `"paths"`（`~` を展開した絶対パスの配列）を足す。`config set` では受けない（`allowed` に出ない）
 - `defaults.command` は出さない（1.7）。項目ごとの `label`・`description` は `list --json` で読む
 - `allowed` は `config set` が受ける値の一覧（呼ぶ側が選択肢を決め打ちしないため）
 - `repos.yml` が無い時は、全部を既定の値で返す（0・`ok`）。壊れている時は 4 `config_invalid`
@@ -581,7 +575,7 @@ ccs のどの口も同じ表を使う。
 **JSON の例**（外側の一部を略す）:
 
 ```json
-{ "schema_version": "1.0.0", "product_id": "ccs", "command": "repo add", "status": "ok", "reasons": [{ "vocab": "ccs.cli", "code": "ok" }], "repo": { "name": "studio-web", "created_config": false } }
+{ "schema_version": "2.0.0", "product_id": "ccs", "command": "repo add", "status": "ok", "reasons": [{ "vocab": "ccs.cli", "code": "ok" }], "repo": { "name": "studio-web", "created_config": false } }
 ```
 
 `--with-paths` の時だけ `repo.path` を足す。フォルダの中身には触らない。
@@ -593,11 +587,10 @@ ccs のどの口も同じ表を使う。
 **書く物**: 台帳からその項目だけを消す（3 章の手順）。
 
 - フォルダ・会話の記録・キャッシュには触らない。その項目に当たっていた会話は、次の走査で「どのプロジェクトにも当たらない会話」になる
-- `launch: false` の見出しも外せる。中にあった項目は残り、一つ上の階に並ぶ
 - その項目に付いていたコメントは一緒に消える（`yaml` パッケージの扱い。`.bak` に残る）
 
 ```json
-{ "schema_version": "1.0.0", "product_id": "ccs", "command": "repo remove", "status": "ok", "reasons": [{ "vocab": "ccs.cli", "code": "ok" }], "repo": { "name": "studio-web" } }
+{ "schema_version": "2.0.0", "product_id": "ccs", "command": "repo remove", "status": "ok", "reasons": [{ "vocab": "ccs.cli", "code": "ok" }], "repo": { "name": "studio-web" } }
 ```
 
 ### 4.3 `ccs config set [--repo <name>] <key> <value> [--json]`
@@ -610,10 +603,11 @@ ccs のどの口も同じ表を使う。
 | `defaults.language` | — | `auto`・`ja`・`en` | `defaults.language`（新しいキー・`i18n.md`） |
 | `defaults.terminal` | — | `terminal`・`""`（消す） | `defaults.terminal`（新しいキー・4.5） |
 | `defaults.update_check` | — | `true`・`false` | `defaults.update_check`（新しいキー・4.4） |
+| `defaults.action_row` | — | `true`・`false` | `defaults.action_row`（v0.7.1〜・`repos-yml-schema.md`。真偽値だけ。引用符つきの `"false"` などは読む時に 4 `config_invalid`） |
 | `label` | 要る | 制御文字なし・80 字まで（コードポイント）・`""`（消す＝`name` を出す） | `repos[].label` |
 | `description` | 要る | 制御文字なし・200 字まで（コードポイント）・`""`（消す） | `repos[].description` |
 
-- 受けないキー（`defaults.command`・`command`・`cwd`・`path`・`custom`・`launch`・`lead`・`disabled`・`tags`・`icon`・`scan`・`name`・`defaults.groups_dir` ほか）→ 6 `key_not_settable`。自由なコマンドの文字列とパスは、呼ぶ側の画面からは変えない（変える人はファイルを直す）
+- 受けないキー（`defaults.command`・`command`・`cwd`・`path`・`custom`・`disabled`・`tags`・`icon`・`scan`・`name` ほか）→ 6 `key_not_settable`。自由なコマンドの文字列とパスは、呼ぶ側の画面からは変えない（変える人はファイルを直す）
 - 検査の順（最初に落ちた物を返す）:
   1. 引数の数（キーと値の 2 つ）: 足りない → 2 `missing_argument`・多い → 2 `extra_argument`
   2. キー: 上の表に無い → 6 `key_not_settable`
@@ -626,7 +620,7 @@ ccs のどの口も同じ表を使う。
 - `defaults.*` のキーは `version: 1` の「足すだけ」に入る。前のバージョンの ccs は `defaults` の未知のキーを黙って無視するので、壊れない
 
 ```json
-{ "schema_version": "1.0.0", "product_id": "ccs", "command": "config set", "status": "ok", "reasons": [{ "vocab": "ccs.cli", "code": "ok" }], "key": "defaults.terminal", "changed": true }
+{ "schema_version": "2.0.0", "product_id": "ccs", "command": "config set", "status": "ok", "reasons": [{ "vocab": "ccs.cli", "code": "ok" }], "key": "defaults.terminal", "changed": true }
 ```
 
 ### 4.4 更新の知らせを止める設定 `defaults.update_check`
@@ -665,7 +659,7 @@ fzf を開かずに、今の一覧の起動の決まりを通して Claude Code 
 | ID の形 | — | UUID の正規表現（今の `UUID_RE`） | 6 `invalid_uuid` |
 | 設定とキャッシュ | `repos.yml` が無い → 4 `config_missing`・壊れている → 4 `config_invalid`・読めない → 3 `config_not_readable` | `state.db` が無い → 4 `cache_missing`・開けない → 3 `cache_not_readable` | 左の語 |
 | 対象を引く | `repos.yml` を直に読む（キャッシュでなく今の値） | キャッシュの `sessions` を UUID で引く（走査はしない） | 5 `repo_not_found`／`session_not_found` |
-| 起動できる項目 | `launch: false` でない・`disabled: true` でない | — | 6 `not_launchable`／`repo_disabled` |
+| 起動できる項目 | `disabled: true` でない | — | 6 `repo_disabled` |
 | 作業フォルダ | `cwd`（無ければ `path`） | 会話の `cwd`（`unknown` は不可） | 6 `session_cwd_unknown` |
 | `$HOME` の下・`..` なし | ✅ | ✅ | 6 `path_outside_home` |
 | フォルダがある | ✅ | ✅ | 6 `path_not_found` |
@@ -701,7 +695,7 @@ fzf を開かずに、今の一覧の起動の決まりを通して Claude Code 
 6. 0（`ok`）で返る。新しいウィンドウの中の `ccs open --here` が、同じ検査をもう一度通してから起こす
 
 ```json
-{ "schema_version": "1.0.0", "product_id": "ccs", "command": "open", "status": "ok", "reasons": [{ "vocab": "ccs.cli", "code": "ok" }], "mode": "new_window", "terminal": "terminal" }
+{ "schema_version": "2.0.0", "product_id": "ccs", "command": "open", "status": "ok", "reasons": [{ "vocab": "ccs.cli", "code": "ok" }], "mode": "new_window", "terminal": "terminal" }
 ```
 
 - `ok` の意味は「検査を通り、端末のアプリに渡せた」。Claude Code が起きたかは見ない（待たない）
@@ -709,26 +703,13 @@ fzf を開かずに、今の一覧の起動の決まりを通して Claude Code 
 
 ---
 
-## 5. 外のグループの定義を読む `defaults.groups_dir`
+## 5. 外のグループの定義を読む `defaults.groups_dir`（v0.7.1 でなくなった）
 
-フォルダがばらばらのプロジェクトを、外の定義ファイルに従って 1 つの見出しの下に並べる。既定は off。
+グループの仕組みは v0.7.1 で丸ごと無くなった。`defaults.groups_dir`（外の `*.json` を読んで 1 つの見出しの下に並べる）も、`repos[].launch`・`repos[].lead` も、`list --json` の `groups[]` と `kind`、`doctor` の `groups_dir`、`open` の `not_launchable` も無い（`schema_version` を 2.0.0 に上げた壊す変更）。
 
-**設定**: `defaults.groups_dir: <フォルダのパス>`（`repos.yml` に人が書く・`config set` では受けない）。`~` を展開し、`$HOME` の下・`SHELL_METACHARS` なし。外れる値は検証のエラー（`path` と同じ）。ccs はこのフォルダに書かない。
+`repos.yml` にこの 3 つのキーが残っていても、ccs は値の形も見ずに使わず、`cfg_groups_gone` の 1 行だけ出して一覧を開く。`launch: false` だった項目は、ほかと同じ起動できる行になる。フォルダの入れ子で子を字下げして出す事と、親の名前を薄く添えて一緒に絞り込める事は、グループとは別の仕組みなので残っている（`findParentRepo`）。
 
-**読む物**: フォルダの直下の `*.json`（下の階は読まない・名前の順・200 個まで・1 個 256 KB まで）。各ファイルから次の 5 つだけを読み、ほかのキーは無視する。
-
-| キー | 読み方 |
-|---|---|
-| `version` | 整数の `1` の物だけ使う。ほかは飛ばす |
-| `id` | 空でない文字列・`SHELL_METACHARS` なし・64 文字まで。重なれば名前の順で先の物。DEL・C1・向きを変える文字は断らずに読む（`groups[].id` は書いたままの値・JSON では `\uXXXX`）。一覧の行のキー（隠れた列）も書いたまま |
-| `label` | 見出しに出す文字列（制御文字と向きを変える文字を空白に置き換える）。無い・置き換えて空なら、同じく置き換えた `id`。それも空なら `?` |
-| `kind` | `logical` の物だけ使う。`physical` などは飛ばす（フォルダの入れ子は今の `path` の入れ子で並ぶ） |
-| `members[].path` | `~` を展開して `repos.yml` の `path` と比べる（`realpath` が取れれば両方を解いて比べる）。当たった項目を `members[]` の順に並べる。当たらない物は出さない |
-
-- 壊れた JSON・形の外れた物は飛ばし、`doctor` の `groups_dir` に `group_files_skipped`（数）で出す。一覧は開く（飛ばした事で一覧を止めない）
-- 読むのは走査の時（`ccs-scan`）。結果を `meta` に `logical_groups` として JSON で置き（`[{ "id", "label", "members": ["<name>", …] }]`）、一覧（`ccs-list`）はそれを読む。`state.db` のスキーマは変えない
-- 一覧の出し方: 起動しない見出し（行の種類 `group:`・キーは `@<id>` で `repos.yml` の名前と分ける）の下に、当たった項目の行を並べる。`launch: false` の見出しの後に出す（v0.6.0 で `classic` を外した）。同じプロジェクトが、自分の場所と見出しの下の両方に出てよい
-- `list --json` の `groups[]`（2.2）・`doctor` の `groups_dir`（2.1）に出す。`unregistered_members` は当たらなかった数
+章の番号は、ほかの章と下の表からの参照を変えないために残してある。
 
 ---
 
@@ -744,7 +725,6 @@ fzf を開かずに、今の一覧の起動の決まりを通して Claude Code 
 | 6 | 書く土台（3 章）と、`ccs init` の書き足しをそれに寄せる（1 行の形の `repos:` は断る）。`repo add`・`repo remove` | `bin/ccs-init.ts`・新 `bin/ccs-repo.ts` |
 | 7 | `config get`・`config set`、`defaults.update_check`（走査の出力と `meta`）、`defaults.terminal` の検証 | `bin/ccs-config.ts`・`bin/ccs-scan.ts`・`bin/ccs`・`bin/ccs-repo.ts` |
 | 8 | `open --here`（一覧の選んだ後の検査と起動を bash の関数にして共有）→ `open --new-window` | `bin/ccs`・新 `bin/ccs-open.ts` |
-| 9 | `defaults.groups_dir`（走査 → `meta` → 一覧の行・`list --json`・`doctor`） | `bin/ccs-scan.ts`・`bin/ccs-list.ts` |
 | 10 | `--help`・README の節（機械の口・終了コードの表）・CHANGELOG（1.2 の違いを全部） | `bin/ccs`・`README.md`・`CHANGELOG.md` |
 
 - 新しい部品は `ccs-*.ts` の名前にする（コピーで入れる手順は `ccs-*.ts` と `ccs-*.sh` だけを写す。v0.6.0 から出したパッケージは `release/build.sh` が作る `ccs-*.js`）
@@ -784,7 +764,7 @@ fzf を開かずに、今の一覧の起動の決まりを通して Claude Code 
 | 段階 2 を時間切れにする（`CCS_DOCTOR_TIMEOUT` を短くする）・落とす（試験用の差し替え） | 3・`unverifiable`・`modules` が `check_timeout`／`check_crashed`。`checks[]` は 11 個で、段階 2 の検査は `skipped`・`blocked` |
 | `repos.yml` が無い | 0・`config` が `warn`・`config_missing`・`config_layout` が `skipped`・`not_set` |
 | 知らないキーと無いフォルダの両方がある `repos.yml` | 0・`config` が `warn`・`unknown_keys`・`unknown_keys` と `paths_missing` の数 |
-| `defaults.terminal` なし／`terminal` を macOS で／macOS 以外で／アプリが無い | `terminal` が `skipped`・`not_set`／`ok`／`warn`・`terminal_unsupported_os`／`warn`・`terminal_app_missing`。`groups_dir` は `skipped`・`not_set` |
+| `defaults.terminal` なし／`terminal` を macOS で／macOS 以外で／アプリが無い | `terminal` が `skipped`・`not_set`／`ok`／`warn`・`terminal_unsupported_os`／`warn`・`terminal_app_missing` |
 | `state.db` が無い | 0・`cache` が `warn`・`cache_missing`。走らせた後も `state.db` が無い |
 | `repos: [{name: a, path: ~/a}]` の 1 行の形 | `config_layout` が `warn`・`flow_style_repos` |
 | 終了コード | 0・1・2・3 のどれか（4〜7 を使わない）。Ctrl-C で止めた時だけ 130・`ccs.cli` の `interrupted` |
@@ -795,7 +775,7 @@ fzf を開かずに、今の一覧の起動の決まりを通して Claude Code 
 
 | 入力 | 期待 |
 |---|---|
-| `list --json`（見出し・入れ子・`lead`・`disabled` を含む見本） | `repos[]` が `repos.yml` の並び・`kind`・`parent`・`exists` が合う。`path`・`command`・`cwd`・`custom` が無い |
+| `list --json`（入れ子・`disabled`・`pin` を含む見本） | `repos[]` が `repos.yml` の並び・`pin`・`parent`・`exists` が合う。`path`・`command`・`cwd`・`custom` が無い |
 | `list --json --with-paths` | `path` が展開した絶対パス |
 | `list`（`--json` なし） | 2・`json_required` |
 | `list --json` で `repos.yml` が無い・壊れている | 4・`config_missing`／`config_invalid`（`detail` あり） |
@@ -826,7 +806,6 @@ fzf を開かずに、今の一覧の起動の決まりを通して Claude Code 
 | `repo add ~/p/2024`（フォルダの名前が数） | 6・`needs_quoting` |
 | `repo add ~/p/x --name` に U+202E・U+2066・U+009B・U+007F のどれかを含む名前 | 6・`invalid_value`・ファイルが変わらない（タブなどの C0 は `unsafe_characters`） |
 | 手で書いた名前に U+202E（`name: "x<U+202E>y"`）の `list --json` | 0・`repos[].name` を読むと書いたままの値・標準出力のバイトに U+202E が無い（`\u202e` の形） |
-| `label` の無いグループの定義で `id` に U+202E | `groups[].id` は書いたまま・`groups[].label` は U+202E を除いた物・一覧の見える列（1〜3）に U+202E が無い |
 | `repo add ~/p/web --name web`（`web` がある） | 6・`name_taken` |
 | `repo add ~/q/web`（`--name` なし・`web` がある） | 0・名前は `web-2` |
 | 同じフォルダを 2 度 | 2 度目は 6・`path_taken` |
@@ -861,7 +840,7 @@ fzf を開かずに、今の一覧の起動の決まりを通して Claude Code 
 | `open --repo web` を擬似端末で（`CCS_CMD` を引数を書き出す偽の命令に） | `cwd` で、優先順どおりの命令が起きる |
 | `open --session <UUID>` を擬似端末で | 会話の `cwd` で `--resume <UUID>` が付く |
 | `open --repo nosuch`・`open --session <無い UUID>`・`open --session not-a-uuid` | 5・5・6（`invalid_uuid`） |
-| `launch: false` の項目・`disabled: true` の項目・`$HOME` の外を指す項目・フォルダが無い項目 | 6・それぞれの語。今いるフォルダで起きない |
+| `disabled: true` の項目・`$HOME` の外を指す項目・フォルダが無い項目 | 6・それぞれの語。今いるフォルダで起きない |
 | `open --repo web --terminal terminal`（`--new-window` なし）・`open --repo web --new-window --terminal iterm` | 2・`conflicting_options`／2・`invalid_argument` |
 | `open --repo web`（TTY なし・`CCS_CMD` を PATH に無い命令に） | 4・`dependency_missing`・`detail: claude`（TTY より先） |
 | `open --session <UUID>` で、会話の項目が `repos.yml` に無い・`repos.yml` が壊れている | `defaults.command` から後の優先順で起こす／4・`config_invalid` |

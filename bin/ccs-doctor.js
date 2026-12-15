@@ -24,7 +24,6 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isMap, isScalar, isSeq, parseDocument } from "yaml";
 import { getPaths, readConfig, ConfigError } from "./ccs-config.js";
-import { readLogicalGroups } from "./ccs-groups.js";
 import { envelope, EXIT_CODE } from "./ccs-machine.js";
 import { jsonForTerminal } from "./ccs-sanitize.js";
 import { pathToFileURL } from "node:url";
@@ -42,7 +41,6 @@ export const CHECK_ORDER = [
     "config_layout",
     "cache",
     "terminal",
-    "groups_dir",
 ];
 export const REQUIRED = new Set([
     "node",
@@ -137,7 +135,7 @@ export function checkConfig() {
         layout: checkLayout(source),
         terminal: config.settings.terminal,
         updateCheck: config.settings.updateCheck,
-        groupsDir: checkGroupsDir(config),
+        actionRow: config.settings.actionRow,
     };
 }
 /**
@@ -210,23 +208,6 @@ export function decide(checks) {
     return { status: "ok", codes: ["ok"] };
 }
 /**
- * `groups_dir`: when defaults.groups_dir is set, can its folder be read, and
- * was every group file usable? Counts only (no file or group name).
- */
-export function checkGroupsDir(config) {
-    const dir = config.settings.groupsDir;
-    if (!dir)
-        return { name: "groups_dir", status: "skipped", code: "not_set" };
-    const read = readLogicalGroups(dir, config.repos);
-    if (read.missing)
-        return { name: "groups_dir", status: "warn", code: "groups_dir_missing" };
-    const counts = { groups: read.groups.length, files_skipped: read.skipped };
-    if (read.skipped > 0) {
-        return { name: "groups_dir", status: "warn", code: "group_files_skipped", ...counts };
-    }
-    return { name: "groups_dir", status: "ok", code: "ok", ...counts };
-}
-/**
  * `terminal`: when defaults.terminal is set, can `ccs open --new-window` use
  * it here (macOS, and the app's bundle in its fixed place)?
  */
@@ -254,11 +235,6 @@ export async function runDoctor(stage1) {
         ? await checkCache()
         : { name: "cache", status: "skipped", code: "blocked" };
     const terminal = await checkTerminal(found.terminal ?? null);
-    const groupsDir = found.groupsDir ?? {
-        name: "groups_dir",
-        status: "skipped",
-        code: found.config.status === "fail" ? "blocked" : "not_set",
-    };
     const checks = [
         node,
         tsx,
@@ -270,7 +246,6 @@ export async function runDoctor(stage1) {
         found.layout,
         cache,
         terminal,
-        groupsDir,
     ];
     const { status, codes } = decide(checks);
     const updateOffByEnv = (process.env.CCS_NO_UPDATE_CHECK ?? "") !== "";
@@ -285,6 +260,9 @@ export async function runDoctor(stage1) {
             ui: "simple",
             update_check: updateOffByEnv || updateOffByConfig ? "off" : "on",
             update_check_off_by: updateOffByEnv ? "env" : updateOffByConfig ? "config" : null,
+            // The row above the list (Settings, Language, Help): "off" only when
+            // repos.yml says defaults.action_row: false.
+            action_row: found.actionRow === false ? "off" : "on",
             // The language bin/ccs decided for this run (docs/design/i18n.md 2).
             language: currentLang(),
         },

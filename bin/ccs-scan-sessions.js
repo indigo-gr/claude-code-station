@@ -12,8 +12,8 @@
  *
  * Source of truth: docs/design/sqlite-schema.md
  */
-import { readdir, readFile, stat } from "node:fs/promises";
-import { existsSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { getAllRepos } from "./ccs-db.js";
@@ -26,103 +26,251 @@ import { extractText, nowIso, MAX_JSONL_SIZE, UUID_RE } from "./ccs-utils.js";
 const MAX_TOPIC_LEN = 200;
 const MAX_SUMMARY_LEN = 1000;
 const SUMMARY_RE = /<!--\s*ECC:SUMMARY:START\s*-->([\s\S]*?)<!--\s*ECC:SUMMARY:END\s*-->/;
-export async function parseSessionJsonl(filePath, projectDir, size, mtimeIso) {
+const SUMMARY_START_RE = /<!--\s*ECC:SUMMARY:START\s*-->/;
+const HEAD_BYTES = 4096;
+export function readScanState(raw) {
+    if (!raw)
+        return null;
+    try {
+        const s = JSON.parse(raw);
+        if (s.v !== 1)
+            return null;
+        for (const k of ["off", "size", "ino", "last", "count"]) {
+            if (typeof s[k] !== "number" || !Number.isFinite(s[k]))
+                return null;
+        }
+        for (const k of ["cwd", "branch", "user", "open"]) {
+            if (typeof s[k] !== "boolean")
+                return null;
+        }
+        for (const k of ["head", "first", "latest"]) {
+            if (typeof s[k] !== "string")
+                return null;
+        }
+        return s;
+    }
+    catch {
+        return null;
+    }
+}
+function sha1(buf) {
+    return createHash("sha1").update(buf).digest("hex");
+}
+function readRange(fd, from, to) {
+    const len = Math.max(0, to - from);
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+        const n = readSync(fd, buf, got, len - got, from + got);
+        if (n === 0)
+            break;
+        got += n;
+    }
+    return got === len ? buf : buf.subarray(0, got);
+}
+/** The first user text as the topic keeps it (before masking). */
+function userText(entry) {
+    if (entry.type !== "user" || !entry.message || typeof entry.message !== "object")
+        return "";
+    const raw = extractText(entry.message.content);
+    if (!raw || raw.includes("[Request interrupted by user"))
+        return "";
+    return raw
+        .replace(/<[a-z_-]+>[\s\S]*?<\/[a-z_-]+>/gi, "")
+        .replace(/<[^>]+>/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+/**
+ * Parse a session JSONL file, from the top or on from `prev` (the row's
+ * scan_state and columns). `size` and `ino` come from the caller's stat;
+ * bytes written after it are left for the next scan. Synchronous: the scan
+ * runs the whole pass in one write transaction.
+ */
+export function parseSessionJsonl(filePath, projectDir, size, mtimeIso, ino = 0, prev) {
     const fileBase = basename(filePath).replace(/\.jsonl$/, "");
     if (!UUID_RE.test(fileBase))
         return null;
     if (size === 0 || size > MAX_JSONL_SIZE)
         return null;
-    let content;
+    let fd;
     try {
-        content = await readFile(filePath, "utf-8");
+        fd = openSync(filePath, "r");
     }
     catch {
         return null;
     }
-    const lines = content.split("\n").filter((l) => l.trim().length > 0);
-    if (lines.length === 0)
-        return null;
-    let cwd = "";
-    let branch = null;
-    let firstTs = "";
-    let lastTs = "";
-    let firstUserMsg = "";
-    let msgCount = 0;
-    for (const line of lines) {
-        let entry;
-        try {
-            entry = JSON.parse(line);
+    try {
+        // Go on from the last read only when the file is the same one, has only
+        // grown, and still holds what was read (the byte before `off` and the
+        // head). Anything else reads from the top.
+        let st = prev?.state ?? null;
+        if (st) {
+            const ok = st.size <= size &&
+                st.off <= size &&
+                st.ino === ino &&
+                !st.open &&
+                (st.off === 0 ? st.last === -1 : readRange(fd, st.off - 1, st.off)[0] === st.last) &&
+                sha1(readRange(fd, 0, Math.min(st.off, HEAD_BYTES))) === st.head;
+            if (!ok)
+                st = null;
         }
-        catch {
-            continue;
+        const from = st ? st.off : 0;
+        const buf = readRange(fd, from, size);
+        // Taken without a newline at EOF last time: a line that goes on with
+        // no newline first would read differently from the top.
+        if (st && st.last !== 0x0a && buf.length > 0 && buf[0] !== 0x0a) {
+            return parseSessionJsonl(filePath, projectDir, size, mtimeIso, ino, null);
         }
-        // message_count means CONVERSATION messages (audit logic H-4) — JSONL
-        // also carries summary/meta/tool rows which must not inflate the count.
-        // ccs-preview-session.ts counts the same way.
-        if (entry.type === "user" || entry.type === "assistant")
-            msgCount++;
-        if (!cwd && typeof entry.cwd === "string")
-            cwd = entry.cwd;
-        if (!branch && typeof entry.gitBranch === "string") {
-            branch = entry.gitBranch || null;
-        }
-        const ts = typeof entry.timestamp === "string" ? entry.timestamp : "";
-        if (ts) {
-            // min/max by value, not by line order (audit logic M-6): sidechain rows
-            // can be appended out of chronological order. ISO 8601 (always Z here)
-            // sorts lexicographically, so string comparison is safe.
-            if (!firstTs || ts < firstTs)
-                firstTs = ts;
-            if (!lastTs || ts > lastTs)
-                lastTs = ts;
-        }
-        if (!firstUserMsg &&
-            entry.type === "user" &&
-            entry.message &&
-            typeof entry.message === "object") {
-            const raw = extractText(entry.message.content);
-            if (raw && !raw.includes("[Request interrupted by user")) {
-                firstUserMsg = raw
-                    .replace(/<[a-z_-]+>[\s\S]*?<\/[a-z_-]+>/gi, "")
-                    .replace(/<[^>]+>/g, "")
-                    .replace(/\s+/g, " ")
-                    .trim();
+        let cwdRaw = "";
+        let cwdFound = st?.cwd ?? false;
+        let branch = null;
+        let branchFound = st?.branch ?? false;
+        let firstUserMsg = "";
+        let userFound = st?.user ?? false;
+        let firstTs = st?.first ?? "";
+        let lastTs = st?.latest ?? "";
+        let msgCount = st?.count ?? 0;
+        // Lines by byte offset; a last line with no newline is taken only when
+        // it is whole JSON (a read from the top parses it the same way); else
+        // the next read starts at it.
+        let pos = 0;
+        let taken = 0;
+        let nonBlank = false;
+        while (pos < buf.length) {
+            const nl = buf.indexOf(0x0a, pos);
+            const end = nl === -1 ? buf.length : nl;
+            const line = buf.toString("utf-8", pos, end);
+            let entry = null;
+            if (line.trim().length > 0) {
+                nonBlank = true;
+                try {
+                    entry = JSON.parse(line);
+                }
+                catch {
+                    entry = null;
+                }
+            }
+            if (nl === -1) {
+                if (entry === null && line.trim().length > 0)
+                    break; // partial: read again next time
+                taken = buf.length;
+            }
+            else {
+                taken = nl + 1;
+            }
+            pos = end + 1;
+            if (!entry || typeof entry !== "object")
+                continue;
+            // message_count means CONVERSATION messages (audit logic H-4) — JSONL
+            // also carries summary/meta/tool rows which must not inflate the count.
+            // ccs-preview-session.ts counts the same way.
+            if (entry.type === "user" || entry.type === "assistant")
+                msgCount++;
+            if (!cwdFound && typeof entry.cwd === "string" && entry.cwd) {
+                cwdRaw = entry.cwd;
+                cwdFound = true;
+            }
+            if (!branchFound && typeof entry.gitBranch === "string" && entry.gitBranch) {
+                branch = entry.gitBranch;
+                branchFound = true;
+            }
+            const ts = typeof entry.timestamp === "string" ? entry.timestamp : "";
+            if (ts) {
+                // min/max by value, not by line order (audit logic M-6): sidechain rows
+                // can be appended out of chronological order. ISO 8601 (always Z here)
+                // sorts lexicographically, so string comparison is safe.
+                if (!firstTs || ts < firstTs)
+                    firstTs = ts;
+                if (!lastTs || ts > lastTs)
+                    lastTs = ts;
+            }
+            if (!userFound) {
+                const u = userText(entry);
+                if (u) {
+                    firstUserMsg = u;
+                    userFound = true;
+                }
             }
         }
+        // A file with no line at all: nothing to list (as before).
+        if (!st && !nonBlank)
+            return null;
+        // summary: the first START…END block in the file. Searched in what this
+        // read saw (the unread tail too, as a read from the top does); a START
+        // with no END yet makes the next read start from the top.
+        // Pipeline order matters: strip control chars first so secret patterns see
+        // clean text, mask BEFORE truncation so a token straddling the
+        // MAX_SUMMARY_LEN/MAX_TOPIC_LEN boundary is still redacted intact.
+        let summary = st ? prev.carry.summary : null;
+        let open = false;
+        if (summary === null) {
+            const text = buf.toString("utf-8");
+            const m = SUMMARY_RE.exec(text);
+            if (m) {
+                summary = maskSecrets(stripControlChars(m[1].trim())).slice(0, MAX_SUMMARY_LEN);
+            }
+            else if (SUMMARY_START_RE.test(text)) {
+                open = true;
+            }
+        }
+        let topic;
+        if (st && st.user)
+            topic = prev.carry.topic;
+        else
+            topic = firstUserMsg ? maskSecrets(stripControlChars(firstUserMsg)).slice(0, MAX_TOPIC_LEN) : null;
+        // Trust boundary (audit H-1/M-2/NEW-1): the JSONL cwd field is attacker
+        // controllable and later reaches the fzf row, the Ctrl-Y clipboard command
+        // and a shell `cd`. Gate on the RAW value first — reject any shell
+        // metacharacter / control char (a rejected cwd degrades to the "unknown"
+        // sentinel, which bin/ccs treats as non-launchable) — then mask any secret
+        // embedded in an otherwise-clean path before it is stored/displayed (M-2).
+        let cwd;
+        if (st && st.cwd)
+            cwd = prev.carry.cwd;
+        else {
+            const cleanCwd = cwdRaw ? sanitizeSessionCwd(cwdRaw) : null;
+            cwd = (cleanCwd ? maskSecrets(cleanCwd) : null) ?? "unknown";
+        }
+        let branchOut;
+        if (st && st.branch)
+            branchOut = prev.carry.branch;
+        else
+            branchOut = branch ? stripControlChars(branch) || null : null;
+        const off = from + taken;
+        const state = {
+            v: 1,
+            off,
+            size,
+            ino,
+            last: off === 0 ? -1 : (taken > 0 ? buf[taken - 1] : st.last),
+            head: sha1(readRange(fd, 0, Math.min(off, HEAD_BYTES))),
+            cwd: cwdFound,
+            branch: branchFound,
+            user: userFound,
+            open,
+            first: firstTs,
+            latest: lastTs,
+            count: msgCount,
+        };
+        return {
+            uuid: fileBase,
+            project_dir: projectDir,
+            cwd,
+            branch: branchOut,
+            started_at: firstTs || mtimeIso,
+            last_activity_at: lastTs || mtimeIso,
+            message_count: msgCount,
+            topic,
+            summary,
+            jsonl_size: size,
+            jsonl_mtime: mtimeIso,
+            scan_state: JSON.stringify(state),
+        };
     }
-    // summary: search whole content
-    // Pipeline order matters: strip control chars first so secret patterns see
-    // clean text, mask BEFORE truncation so a token straddling the
-    // MAX_SUMMARY_LEN/MAX_TOPIC_LEN boundary is still redacted intact.
-    let summary = null;
-    const summaryMatch = SUMMARY_RE.exec(content);
-    if (summaryMatch) {
-        summary = maskSecrets(stripControlChars(summaryMatch[1].trim())).slice(0, MAX_SUMMARY_LEN);
+    finally {
+        closeSync(fd);
     }
-    const topic = firstUserMsg
-        ? maskSecrets(stripControlChars(firstUserMsg)).slice(0, MAX_TOPIC_LEN)
-        : null;
-    // Trust boundary (audit H-1/M-2/NEW-1): the JSONL cwd field is attacker
-    // controllable and later reaches the fzf row, the Ctrl-Y clipboard command
-    // and a shell `cd`. Gate on the RAW value first — reject any shell
-    // metacharacter / control char (a rejected cwd degrades to the "unknown"
-    // sentinel, which bin/ccs treats as non-launchable) — then mask any secret
-    // embedded in an otherwise-clean path before it is stored/displayed (M-2).
-    const cleanCwd = cwd ? sanitizeSessionCwd(cwd) : null;
-    const safeCwd = cleanCwd ? maskSecrets(cleanCwd) : null;
-    return {
-        uuid: fileBase,
-        project_dir: projectDir,
-        cwd: safeCwd ?? "unknown",
-        branch: branch ? stripControlChars(branch) || null : null,
-        started_at: firstTs || mtimeIso,
-        last_activity_at: lastTs || mtimeIso,
-        message_count: msgCount,
-        topic,
-        summary,
-        jsonl_size: size,
-        jsonl_mtime: mtimeIso,
-    };
 }
 // ---------------------------------------------------------------------------
 // cwd → repo resolution
@@ -182,19 +330,24 @@ export async function scanSessions(db) {
         return { indexed: 0, skipped: 0 };
     const repos = getAllRepos(db);
     const resolveRepoName = buildRepoResolver(repos);
-    // Existing session mtimes
+    // Existing session mtimes and sizes (the size says whether scan_state is
+    // still about this row: an older ccs updates the row without it).
     const existing = new Map();
     for (const row of db
-        .prepare(`SELECT uuid, jsonl_mtime FROM sessions`)
+        .prepare(`SELECT uuid, jsonl_mtime, jsonl_size FROM sessions`)
         .all()) {
-        existing.set(row.uuid, row.jsonl_mtime);
+        existing.set(row.uuid, { mtime: row.jsonl_mtime, size: row.jsonl_size });
     }
+    const prevStmt = db.prepare(`SELECT cwd, branch, topic, summary, jsonl_size, scan_state FROM sessions WHERE uuid = ?`);
     const validUuids = new Set();
     let indexed = 0;
     let skipped = 0;
+    // Synchronous fs from here on (readdir with file types, one stat per
+    // session file): the whole pass is one write transaction, and the scan is
+    // a process of its own.
     let projectDirs;
     try {
-        projectDirs = await readdir(projectsDir);
+        projectDirs = readdirSync(projectsDir, { withFileTypes: true });
     }
     catch {
         return { indexed: 0, skipped: 0 };
@@ -205,11 +358,11 @@ export async function scanSessions(db) {
     const upsertStmt = db.prepare(`INSERT INTO sessions (
        uuid, repo_name, project_dir, cwd, branch,
        started_at, last_activity_at, message_count,
-       topic, summary, jsonl_size, jsonl_mtime, indexed_at
+       topic, summary, jsonl_size, jsonl_mtime, indexed_at, scan_state
      ) VALUES (
        @uuid, @repo_name, @project_dir, @cwd, @branch,
        @started_at, @last_activity_at, @message_count,
-       @topic, @summary, @jsonl_size, @jsonl_mtime, @indexed_at
+       @topic, @summary, @jsonl_size, @jsonl_mtime, @indexed_at, @scan_state
      )
      ON CONFLICT(uuid) DO UPDATE SET
        repo_name = excluded.repo_name,
@@ -223,111 +376,126 @@ export async function scanSessions(db) {
        summary = excluded.summary,
        jsonl_size = excluded.jsonl_size,
        jsonl_mtime = excluded.jsonl_mtime,
-       indexed_at = excluded.indexed_at`);
+       indexed_at = excluded.indexed_at,
+       scan_state = excluded.scan_state`);
     // Oversized JSONLs are still resumable sessions: keep the last good row
     // but stamp the new size/mtime so the mtime cache skips the file on the
     // next scan instead of re-attempting (and re-skipping) it forever
-    // (review C-4).
+    // (review C-4). scan_state goes: the row no longer matches it.
     const touchStmt = db.prepare(`UPDATE sessions
         SET jsonl_size = @jsonl_size,
             jsonl_mtime = @jsonl_mtime,
-            indexed_at = @indexed_at
+            indexed_at = @indexed_at,
+            scan_state = NULL
       WHERE uuid = @uuid`);
-    for (const projName of projectDirs) {
-        const projPath = join(projectsDir, projName);
-        let projStat;
-        try {
-            projStat = await stat(projPath);
-        }
-        catch {
-            continue;
-        }
-        if (!projStat.isDirectory())
-            continue;
-        let files;
-        try {
-            files = await readdir(projPath);
-        }
-        catch {
-            continue;
-        }
-        for (const f of files) {
-            if (!f.endsWith(".jsonl"))
-                continue;
-            const uuid = f.replace(/\.jsonl$/, "");
-            if (!UUID_RE.test(uuid))
-                continue;
-            const full = join(projPath, f);
-            let st;
+    const pass = db.transaction(() => {
+        for (const proj of projectDirs) {
+            const projName = proj.name;
+            const projPath = join(projectsDir, projName);
+            // A symlink is followed, as stat() did.
+            if (!proj.isDirectory()) {
+                if (!proj.isSymbolicLink())
+                    continue;
+                try {
+                    if (!statSync(projPath).isDirectory())
+                        continue;
+                }
+                catch {
+                    continue;
+                }
+            }
+            let files;
             try {
-                st = await stat(full);
+                files = readdirSync(projPath);
             }
             catch {
                 continue;
             }
-            validUuids.add(uuid);
-            const mtimeIso = new Date(st.mtimeMs).toISOString();
-            if (existing.get(uuid) === mtimeIso) {
-                skipped++;
-                continue;
-            }
-            if (st.size > MAX_JSONL_SIZE) {
-                if (existing.has(uuid)) {
-                    touchStmt.run({
-                        jsonl_size: st.size,
-                        jsonl_mtime: mtimeIso,
-                        indexed_at: nowIso(),
-                        uuid,
-                    });
+            for (const f of files) {
+                if (!f.endsWith(".jsonl"))
+                    continue;
+                const uuid = f.replace(/\.jsonl$/, "");
+                if (!UUID_RE.test(uuid))
+                    continue;
+                const full = join(projPath, f);
+                let st;
+                try {
+                    st = statSync(full);
                 }
-                // Never indexed before it crossed the limit: nothing usable can be
-                // extracted without reading 50MB+, so it stays unlisted by design.
-                skipped++;
-                continue;
-            }
-            try {
-                const parsed = await parseSessionJsonl(full, projName, st.size, mtimeIso);
-                if (!parsed) {
+                catch {
+                    continue;
+                }
+                validUuids.add(uuid);
+                const mtimeIso = new Date(st.mtimeMs).toISOString();
+                const had = existing.get(uuid);
+                if (had && had.mtime === mtimeIso) {
                     skipped++;
                     continue;
                 }
-                const repoName = resolveRepoName(parsed.cwd);
-                upsertStmt.run({
-                    uuid: parsed.uuid,
-                    repo_name: repoName,
-                    project_dir: parsed.project_dir,
-                    cwd: parsed.cwd,
-                    branch: parsed.branch,
-                    started_at: parsed.started_at,
-                    last_activity_at: parsed.last_activity_at,
-                    message_count: parsed.message_count,
-                    topic: parsed.topic,
-                    summary: parsed.summary,
-                    jsonl_size: parsed.jsonl_size,
-                    jsonl_mtime: parsed.jsonl_mtime,
-                    indexed_at: nowIso(),
-                });
-                indexed++;
-            }
-            catch (err) {
-                process.stderr.write(`[ccs-scan] session ${uuid}: ${err instanceof Error ? err.message : String(err)}\n`);
+                if (st.size > MAX_JSONL_SIZE) {
+                    if (had) {
+                        touchStmt.run({
+                            jsonl_size: st.size,
+                            jsonl_mtime: mtimeIso,
+                            indexed_at: nowIso(),
+                            uuid,
+                        });
+                    }
+                    // Never indexed before it crossed the limit: nothing usable can be
+                    // extracted without reading 50MB+, so it stays unlisted by design.
+                    skipped++;
+                    continue;
+                }
+                try {
+                    let prev = null;
+                    if (had) {
+                        const row = prevStmt.get(uuid);
+                        const state = readScanState(row?.scan_state);
+                        if (row && state && state.size === row.jsonl_size) {
+                            prev = { state, carry: { cwd: row.cwd, branch: row.branch, topic: row.topic, summary: row.summary } };
+                        }
+                    }
+                    const parsed = parseSessionJsonl(full, projName, st.size, mtimeIso, st.ino, prev);
+                    if (!parsed) {
+                        skipped++;
+                        continue;
+                    }
+                    const repoName = resolveRepoName(parsed.cwd);
+                    upsertStmt.run({
+                        uuid: parsed.uuid,
+                        repo_name: repoName,
+                        project_dir: parsed.project_dir,
+                        cwd: parsed.cwd,
+                        branch: parsed.branch,
+                        started_at: parsed.started_at,
+                        last_activity_at: parsed.last_activity_at,
+                        message_count: parsed.message_count,
+                        topic: parsed.topic,
+                        summary: parsed.summary,
+                        jsonl_size: parsed.jsonl_size,
+                        jsonl_mtime: parsed.jsonl_mtime,
+                        indexed_at: nowIso(),
+                        scan_state: parsed.scan_state,
+                    });
+                    indexed++;
+                }
+                catch (err) {
+                    process.stderr.write(`[ccs-scan] session ${uuid}: ${err instanceof Error ? err.message : String(err)}\n`);
+                }
             }
         }
-    }
-    // Delete sessions whose JSONL no longer exists (chunked).
-    const allExisting = Array.from(existing.keys());
-    const toDelete = allExisting.filter((u) => !validUuids.has(u));
-    const CHUNK = 500;
-    for (let i = 0; i < toDelete.length; i += CHUNK) {
-        const chunk = toDelete.slice(i, i + CHUNK);
-        const ph = chunk.map(() => "?").join(",");
-        db.prepare(`DELETE FROM sessions WHERE uuid IN (${ph})`).run(...chunk);
-    }
-    // Re-resolve unmapped sessions (audit logic M-3): mtime-skipped rows keep
-    // the repo_name decided when they were first indexed, so a repo added to
-    // repos.yml afterwards would never claim its past sessions. Cheap pass —
-    // only rows still NULL are reconsidered.
-    const remapTx = db.transaction(() => {
+        // Delete sessions whose JSONL no longer exists (chunked).
+        const toDelete = Array.from(existing.keys()).filter((u) => !validUuids.has(u));
+        const CHUNK = 500;
+        for (let i = 0; i < toDelete.length; i += CHUNK) {
+            const chunk = toDelete.slice(i, i + CHUNK);
+            const ph = chunk.map(() => "?").join(",");
+            db.prepare(`DELETE FROM sessions WHERE uuid IN (${ph})`).run(...chunk);
+        }
+        // Re-resolve unmapped sessions (audit logic M-3): mtime-skipped rows keep
+        // the repo_name decided when they were first indexed, so a repo added to
+        // repos.yml afterwards would never claim its past sessions. Cheap pass —
+        // only rows still NULL are reconsidered.
         const nullRows = db
             .prepare(`SELECT uuid, cwd FROM sessions WHERE repo_name IS NULL`)
             .all();
@@ -338,6 +506,6 @@ export async function scanSessions(db) {
                 updStmt.run(name, row.uuid);
         }
     });
-    remapTx();
+    pass();
     return { indexed, skipped };
 }

@@ -74,7 +74,6 @@ repos:
     path: ~/studio
     icon: "🎬"
     description: 制作チーム
-    launch: false
   - name: Studio-app
     path: ~/studio/app
     label: App team
@@ -175,6 +174,7 @@ async function runTty(
 const ENTER = "\r";
 const ESC = "\u001b";
 const DOWN = "\u001b[B";
+const UP = "\u001b[A";
 const CTRL_U = "\u0015";
 
 /** Index of the box whose top border carries `label` (the guide line also says えらぶ). */
@@ -193,7 +193,17 @@ function listRows(screen: string[]): string[] {
   return rows;
 }
 
-const OPEN: Step[] = [{ wait: "えらぶ", timeout: 30 }, { wait: "中のプロジェクト", timeout: 30 }, { settle: 0.8 }];
+// The guide line. Since v0.7.1 it sits in the list's column under the action
+// row, and may be cut at the right ("Esc: ··") where that column is narrow.
+const GUIDE = "Enter: ひらく   ↑↓ かマウス: えらぶ";
+
+/**
+ * The action row (v0.7.1) takes one line above the guide, on purpose: the
+ * list may give up that one row, and no more, when the row is there.
+ */
+const actionRowLines = (screen: string[]) => (screen.some((l) => l.includes("⚙")) ? 1 : 0);
+
+const OPEN: Step[] = [{ wait: "えらぶ", timeout: 30 }, { wait: "新しく Claude Code を始めます", timeout: 30 }, { settle: 0.8 }];
 
 const reason = skipReason();
 const VERSION = JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf-8")).version as string;
@@ -219,21 +229,25 @@ function upgradeCommand(bin: string): string {
 const UPGRADE = upgradeCommand(CCS_BIN);
 
 describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
-  test("120x36: the frame, the four labels, groups first, cursor off the heading", async () => {
+  test("120x36: the frame, the four labels, the projects first, cursor off the heading", async () => {
     const sb = await makeTtySandbox();
     try {
       const r = await runTty(sb, [120, 36], [...OPEN, { snap: "open" }, { send: ESC }, { exit: 15 }]);
       assert.equal(r.error, null, r.tail.join("\n"));
       const screen = r.snaps.open;
       const text = screen.join("\n");
-      for (const s of ["Claude Code をはじめる", "さがす", "えらぶ", "中身", "Enter: ひらく   ↑↓ かマウス: えらぶ   Esc: やめる", "ここに文字を打つと、しぼりこめます"]) {
+      for (const s of ["Claude Code をはじめる", "さがす", "えらぶ", "中身", GUIDE, "ここに文字を打つと、しぼりこめます"]) {
         assert.ok(text.includes(s), `missing ${s}\n${text}`);
       }
-      const rows = listRows(screen);
+      // Only the list's column: the preview on the right has words of its own
+      // ("…下のプロジェクトを…"), and since v0.7.1 it starts a line higher.
+      const rows = listRows(screen).map((l) => l.split("││")[0]);
       const idx = (s: string) => rows.findIndex((l) => l.includes(s));
-      assert.ok(idx("グループ") >= 0 && idx("グループ") < idx("プロジェクト"), rows.join("\n"));
+      assert.ok(idx("プロジェクト") >= 0, rows.join("\n"));
       assert.ok(idx("プロジェクト") < idx("前の会話のつづき"), rows.join("\n"));
-      assert.match(rows[idx("グループ") + 1], /▶ 🎬 Studio/, "cursor starts on the group, not the heading");
+      // The projects come in name order, so notes is the first row under the
+      // heading and the cursor opens there, not on the heading itself.
+      assert.match(rows[idx("プロジェクト") + 1], /▶ 📁 notes/, "cursor starts on the first project, not the heading");
       assert.ok(!/[├└]/.test(rows.join("\n")), "no tree glyphs");
       // The one look: no prompt or divider from the look v0.6.0 removed.
       assert.ok(!text.includes("ccs>") && !text.includes("Past Sessions"), text);
@@ -244,7 +258,7 @@ describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
     }
   });
 
-  test("typing the group's name keeps the group, its projects, then their conversations; Enter on the header explains", async () => {
+  test("typing a project's name keeps it, the projects in its folder, then their conversations", async () => {
     const sb = await makeTtySandbox();
     try {
       const r = await runTty(sb, [120, 36], [
@@ -252,9 +266,6 @@ describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
         { send: "Studio" },
         { settle: 1.0 },
         { snap: "filtered" },
-        { send: ENTER },
-        { wait: "ここは見出しです。下の行をえらんでください", timeout: 10 },
-        { snap: "on_header" },
         { send: DOWN + DOWN },
         { wait: "Enter: ひらく", timeout: 10 },
         { settle: 0.8 },
@@ -270,7 +281,7 @@ describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
       assert.ok(!rows.some((l) => l.includes("notes")), rows.join("\n"));
       assert.equal(r.exit, 0);
       const log = (await readFile(sb.claudeLog, "utf-8")).trim();
-      assert.equal(log, `${join(sb.home, "studio", "web")}|`, "Down twice from the header = Web team");
+      assert.equal(log, `${join(sb.home, "studio", "web")}|`, "Down twice from the first row = Web team");
       assert.ok(r.tail.some((l) => l.includes("🚀 Claude Code を開きます")));
     } finally {
       await sb.cleanup();
@@ -305,13 +316,13 @@ describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
     }
   });
 
-  test("80x24: the preview moves below and the list keeps 8 rows", async () => {
+  test("80x24: the preview moves below and the list keeps 8 rows (7 with the action row)", async () => {
     const sb = await makeTtySandbox();
     try {
       // The lower preview is short: wait for the card's title, not its end.
       const r = await runTty(sb, [80, 24], [
         { wait: "えらぶ", timeout: 30 },
-        { wait: "グループ「Studio」", timeout: 30 },
+        { wait: "新しく Claude Code を始めます", timeout: 30 },
         { settle: 0.8 },
         { snap: "open" },
         { send: ESC },
@@ -322,7 +333,7 @@ describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
       const listTop = boxTop(screen, "えらぶ");
       const previewTop = boxTop(screen, "中身");
       assert.ok(previewTop > listTop, `preview below the list\n${screen.join("\n")}`);
-      assert.ok(listRows(screen).length >= 8, screen.join("\n"));
+      assert.ok(listRows(screen).length >= 8 - actionRowLines(screen), screen.join("\n"));
       assert.ok(screen.some((l) => l.includes("Enter: ひらく")), "guide line visible");
     } finally {
       await sb.cleanup();
@@ -339,7 +350,7 @@ describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
       });
       assert.equal(r.error, null, r.tail.join("\n"));
       const text = r.snaps.open.join("\n");
-      for (const s of [TITLE, "さがす", "えらぶ", "中身", "Enter: ひらく   ↑↓ かマウス: えらぶ   Esc: やめる"]) {
+      for (const s of [TITLE, "さがす", "えらぶ", "中身", GUIDE]) {
         assert.ok(text.includes(s), `missing ${s}\n${text}`);
       }
       assert.ok(!text.includes("ccs>"), text);
@@ -352,7 +363,7 @@ describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
     }
   });
 
-  test("fzf --filter on the list's rows: the group's name selects exactly the group's rows", async () => {
+  test("fzf --filter on the list's rows: a project's name selects exactly its rows", async () => {
     const sb = await makeTtySandbox();
     try {
       const scan = spawnSync(
@@ -369,7 +380,7 @@ describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
         { input: list.stdout, encoding: "utf-8", env: sb.env },
       );
       const keys = filtered.stdout.split("\n").filter(Boolean).map((l) => l.split("\t")[3]);
-      assert.deepEqual(keys, ["group:Studio", "new:Studio-app", "new:Studio-web", `resume:${SESSION}`]);
+      assert.deepEqual(keys, ["new:Studio", "new:Studio-app", "new:Studio-web", `resume:${SESSION}`]);
     } finally {
       await sb.cleanup();
     }
@@ -385,7 +396,8 @@ describe("bin/ccs on a real fzf (pty)", { skip: reason }, () => {
  * --wide makes the harness behave like that terminal.
  *
  * LIST_ROWS_BASE is what v0.3.3 showed on the same fixture: a new line on the
- * screen must not take rows away from the list. Regenerate it by running this
+ * screen must not take rows away from the list, except the action row's one
+ * line (v0.7.1, shown at every size by decision). Regenerate it by running this
  * file with CCS_TEST_BIN pointing at the v0.3.3 bin/ccs and CCS_TTY_SHOW=1.
  */
 const SIZES: Array<[number, number]> = [[120, 36], [80, 24], [80, 16], [60, 24], [40, 24], [40, 16]];
@@ -433,7 +445,8 @@ describe("the screen at every size (pty)", { skip: reason }, () => {
         assert.equal(r.wraps.open, 0, `${kind}: a line ran past the right edge\n${screen.join("\n")}`);
         const base = LIST_ROWS_BASE[name];
         if (base !== undefined) {
-          assert.ok(rows >= base, `${kind}: ${rows} list rows, v0.3.3 had ${base}\n${screen.join("\n")}`);
+          const floor = base - actionRowLines(screen);
+          assert.ok(rows >= floor, `${kind}: ${rows} list rows, v0.3.3 had ${base} (less the action row: ${floor})\n${screen.join("\n")}`);
         }
       }
     });
@@ -494,8 +507,11 @@ describe("the label stays when the header changes (pty)", { skip: reason }, () =
       const r = await runTty(sb, [120, 36], [
         ...OPEN,
         { snap: "open" },
+        // The cursor opens on the first project, one row below the heading.
+        { send: UP },
+        { settle: 0.5 },
         { send: ENTER },
-        { wait: "ここは見出しです", timeout: 10 },
+        { wait: "ここは区切りの行です", timeout: 10 },
         { snap: "heading" },
         { send: "zzqqxx" },
         { wait: "見つかりません", timeout: 10 },

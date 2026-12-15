@@ -1076,26 +1076,6 @@ describe("display fields that are easy to forget", () => {
     }
   });
 
-  test("a group's card: its description and its members' labels", async () => {
-    const box = await makeBox();
-    try {
-      await mkdir(join(box.home, "team", "app"), { recursive: true });
-      await writeRepos(
-        box,
-        `version: 1\nrepos:\n  - name: team\n    path: ~/team\n    launch: false\n    description: "d\\e]0;PWNED\\aend"\n  - name: team-app\n    path: ~/team/app\n    label: "a\\u202Eend"\n    description: "x\\u0085y"\n`,
-      );
-      scan(box);
-      const p = spawnSync(NODE, [bin("ccs-preview.ts"), "group:team", join(box.home, "team")], {
-        encoding: "utf-8",
-        env: box.env,
-      });
-      assert.equal(p.status, 0, p.stderr);
-      assert.ok(!LEFT.test(p.stdout), JSON.stringify(p.stdout));
-    } finally {
-      await box.cleanup();
-    }
-  });
-
   test("Ctrl-Y cannot put a cwd that walks out of HOME on the clipboard: the row has no such cwd", async () => {
     const box = await makeBox();
     try {

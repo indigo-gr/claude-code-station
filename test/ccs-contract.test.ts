@@ -223,8 +223,6 @@ describe("repos.yml contract: the minimal version 1 sample", () => {
       assert.equal(repo?.description, "");
       assert.equal(repo?.disabled, false);
       assert.equal(repo?.scan, true);
-      assert.equal(repo?.launch, true);
-      assert.equal(repo?.lead, false);
       assert.equal(repo?.label, "");
       assert.deepEqual(repo?.tags, []);
       assert.deepEqual(repo?.custom, {});
@@ -380,9 +378,8 @@ describe("repos.yml contract: the document matches the keys the loader reads", (
         disabled: "false",
         scan: "true",
         icon: '"*"',
-        launch: "true",
         label: "All keys",
-        lead: "false",
+        pin: "false",
         custom: "{ note: made up }",
       };
       assert.deepEqual(sorted(Object.keys(values)), sorted(REPO_TABLE), "this test covers the whole table");

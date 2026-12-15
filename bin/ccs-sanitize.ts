@@ -76,7 +76,7 @@ export function keyForDisplay(key: string): string {
 }
 
 /**
- * A path (a repos.yml `path`, a session cwd, `defaults.groups_dir`) as shown
+ * A path (a repos.yml `path`, a session cwd) as shown
  * on the screen: the same cleaning as a key. The path itself stays as written
  * wherever it is used (launch, `cd`, the cache, `--json`); only what is drawn
  * loses control and reordering characters, and an empty result is `?`.

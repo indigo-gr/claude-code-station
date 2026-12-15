@@ -5,31 +5,30 @@
  * Outputs tab-separated rows for fzf consumption:
  *   <LABEL>\t<DESCRIPTION>\t<BADGES>\t<KIND>:<KEY>\t<CWD>\t<COMMAND>
  *
- * KIND is `new` (launchable repo), `group` (display-only header, repos.yml
- * `launch: false`), `resume` (past session) or `separator`.
+ * KIND is `new` (launchable repo), `resume` (past session) or `separator`.
  *
  * Modes:
  *   --current-only    sessions whose cwd matches CCS_CWD (else process.cwd())
- *   --repos-only      only NEW repo rows (and group headers)
+ *   --repos-only      only NEW repo rows
  *   --sessions-only   only RESUME session rows
  *   (default)         NEW first (alpha, nested repos in a tree under their
  *                     parent), then RESUME (last_activity_at DESC)
  *
- * Look: groups (`launch: false` headers and what is inside them) first,
- * then the other projects, then past conversations, each under a heading row
- * (Japanese); the whole visible line lives in column 1 (fzf shows only that
- * column), column 3 stays empty.
+ * Look: the projects (a project inside another project's folder nested under
+ * it), then past conversations, each under a heading row; the whole visible
+ * line lives in column 1 (fzf shows only that column), column 3 stays empty.
  *
  *   --print-settings  print `update_check=<on|off>` as the last scan stored
  *                     it, then exit
  */
 
 import { homedir } from "node:os";
-import { openDb, getMeta, reposV3Columns } from "./ccs-db.ts";
-import { groupsFromMeta } from "./ccs-groups.ts";
+import { openDb, getMeta, reposAddedColumns } from "./ccs-db.ts";
 import { getPaths } from "./ccs-config.ts";
 import { SHELL_METACHARS } from "./ccs-sanitize.ts";
 import {
+  sessionGate,
+  sessionShown,
   truncate,
   formatFriendlyTime,
   repoDisplayName,
@@ -80,9 +79,9 @@ interface RepoRowFull {
   icon: string;
   disabled: number;
   scan_enabled: number;
-  launch: number;
   label: string;
-  lead: number;
+  /** 0 = an ordinary row; otherwise its place in repos.yml (ccs-db RepoRow). */
+  pin: number;
   custom_json: string;
   // stats (LEFT JOINed, may be null)
   is_git: number | null;
@@ -92,13 +91,6 @@ interface RepoRowFull {
   handoff_count: number | null;
   pending_count: number | null;
   session_last_at: string | null;
-}
-
-// A child marked `lead: true` (the group's director / coordinator) comes
-// first among its siblings; the rest keep name order. Top-level repos are
-// never reordered — a lead only means something inside a group.
-function leadFirst<T extends { lead?: number }>(kids: T[]): T[] {
-  return [...kids.filter((k) => k.lead === 1), ...kids.filter((k) => k.lead !== 1)];
 }
 
 interface SessionRowFull {
@@ -123,10 +115,10 @@ function isWellFormedRow(row: string): boolean {
 //
 // A 6-column TSV (bin/ccs reads KIND:KEY, CWD and COMMAND from columns 4-6
 // and never the LABEL); the whole visible line lives in column 1 — bin/ccs
-// shows only that column (`--with-nth=1`), and fzf can only search what it shows. That is why a
-// row inside a group carries the group's name (dim, after the description):
-// typing the group's name narrows the list to the group, its projects and
-// their conversations.
+// shows only that column (`--with-nth=1`), and fzf can only search what it
+// shows. That is why a row nested under another project carries that
+// project's name (dim, after the description): typing it narrows the list to
+// that project, the projects in its folder and their conversations.
 
 const DIM = "\x1b[2m";
 const BOLD = "\x1b[1m";
@@ -151,51 +143,44 @@ interface SimpleNode {
   depth: number;
 }
 
+/** The pinned rows, in the order repos.yml writes them (`pin` holds it). */
+function pinnedFirst(repos: RepoRowFull[]): RepoRowFull[] {
+  return repos.filter((r) => r.pin > 0).sort((a, b) => a.pin - b.pin);
+}
+
 /**
- * The nesting (findParentRepo, name order) flattened with depths,
- * split into the two simple sections: top-level `launch: false` headers with
- * everything under them, then every other top-level repo with its subtree.
+ * The nesting (findParentRepo, name order) flattened with depths: every
+ * top-level repo, each followed by the repos inside its folder. A pinned row
+ * is left out here — it is listed on its own, above the heading — and is
+ * never anyone's parent either, so the entries inside its folder nest as they
+ * would without it (a disabled entry is skipped the same way).
  */
-function simpleSections(repos: RepoRowFull[]): {
-  groups: SimpleNode[];
-  projects: SimpleNode[];
-} {
+function simpleNodes(repos: RepoRowFull[]): SimpleNode[] {
+  const nestable = repos.filter((r) => r.pin === 0);
   const children = new Map<RepoRowFull | null, RepoRowFull[]>();
-  for (const r of repos) {
-    const parent = findParentRepo(r, repos);
+  for (const r of nestable) {
+    const parent = findParentRepo(r, nestable);
     const siblings = children.get(parent) ?? [];
     siblings.push(r);
     children.set(parent, siblings);
   }
-  const walk = (
-    node: RepoRowFull,
-    parent: RepoRowFull | null,
-    depth: number,
-    out: SimpleNode[],
-  ): void => {
+  const out: SimpleNode[] = [];
+  const walk = (node: RepoRowFull, parent: RepoRowFull | null, depth: number): void => {
     out.push({ repo: node, parent, depth });
-    for (const kid of leadFirst(children.get(node) ?? [])) walk(kid, node, depth + 1, out);
+    for (const kid of children.get(node) ?? []) walk(kid, node, depth + 1);
   };
-  const groups: SimpleNode[] = [];
-  const projects: SimpleNode[] = [];
-  for (const root of children.get(null) ?? []) {
-    walk(root, null, 0, root.launch === 0 ? groups : projects);
-  }
-  return { groups, projects };
+  for (const root of children.get(null) ?? []) walk(root, null, 0);
+  return out;
 }
 
-/** Marks a group's lead entry (repos.yml `lead: true`) in the list. */
-const LEAD_ICON = "👑";
-
 /**
- * The icon as drawn in the list: control characters stripped, a lead
- * shown as 👑, and always two columns wide — an emoji without emoji
- * presentation (🛰, ✍️, 🛠️) is one column for fzf and the terminal, and its
- * glyph would otherwise run into the name.
+ * The icon as drawn in the list: control characters stripped, and always two
+ * columns wide — an emoji without emoji presentation (🛰, ✍️, 🛠️) is one
+ * column for fzf and the terminal, and its glyph would otherwise run into the
+ * name.
  */
-function simpleIcon(repo: { icon: string; lead?: number }): string {
-  const icon = repo.lead === 1 ? LEAD_ICON : truncate(repo.icon || "", 8) || "📁";
-  return padDisplay(icon, 2);
+function simpleIcon(repo: { icon: string }): string {
+  return padDisplay(truncate(repo.icon || "", 8) || "📁", 2);
 }
 
 function simpleHead(n: SimpleNode): string {
@@ -207,83 +192,30 @@ function simpleRepoRow(n: SimpleNode, nameCol: number): string {
   const displayName = repoDisplayName(r);
   const head = simpleHead(n);
   const gap = " ".repeat(Math.max(0, nameCol - displayWidth(head)));
-  // Bold only the name of a group header; the padding is computed on the
-  // plain text, so the styling does not shift the description column.
-  const styled =
-    r.launch === 0
-      ? `${SIMPLE_INDENT.repeat(n.depth)}${simpleIcon(r)} ${BOLD}${displayName}${RESET}${gap}`
-      : `${head}${gap}`;
   const desc = truncate(r.description || "", DESC_MAX);
   const parentName = n.parent ? repoDisplayName(n.parent) : null;
   const hint =
     parentName && parentName !== displayName
       ? `  ${DIM}${t("list_parent_hint", { parent: parentName })}${RESET}`
       : "";
-  const label = `${styled}  ${desc}${hint}`;
-  if (r.launch === 0) {
-    return [label, desc, "", `group:${r.name}`, r.path, ""].join("\t");
-  }
+  const label = `${head}${gap}  ${desc}${hint}`;
   const cwd = r.cwd && r.cwd.length > 0 ? r.cwd : r.path;
   return [label, desc, "", `new:${r.name}`, cwd, r.command || "claude"].join("\t");
 }
 
-/** A logical group (defaults.groups_dir) with the listed repos it holds. */
-interface LogicalView {
-  id: string;
-  label: string;
-  members: RepoRowFull[];
-}
-
-/** Match the stored groups to the listed (enabled) repos; empty groups go. */
-function logicalGroupsOf(
-  groups: { id: string; label: string; members: string[] }[],
-  repos: RepoRowFull[],
-): LogicalView[] {
-  const byName = new Map(repos.map((r) => [r.name, r]));
-  return groups
-    .map((g) => ({
-      id: g.id,
-      label: g.label,
-      members: g.members.map((n) => byName.get(n)).filter((r): r is RepoRowFull => r !== undefined),
-    }))
-    .filter((g) => g.members.length > 0);
-}
-
-/** The icon of a logical group's header (not a repos.yml entry, so no icon of its own). */
-const LOGICAL_ICON = "🗂";
-
-/** Simple rows of a logical group: the bold header, then its members one level in. */
-function simpleLogicalRows(g: LogicalView, nameCol: number): string[] {
-  const head = `${padDisplay(LOGICAL_ICON, 2)} ${truncate(g.label, 40)}`;
-  const gap = " ".repeat(Math.max(0, nameCol - displayWidth(head)));
-  const styled = `${padDisplay(LOGICAL_ICON, 2)} ${BOLD}${truncate(g.label, 40)}${RESET}${gap}`;
-  return [
-    [`${styled}  `, "", "", `group:@${g.id}`, "", ""].join("\t"),
-    ...g.members.map((r) => simpleRepoRow({ repo: r, parent: null, depth: 1 }, nameCol)),
-  ];
-}
-
-function simpleRepoRows(repos: RepoRowFull[], logical: LogicalView[] = []): string[] {
-  const { groups, projects } = simpleSections(repos);
-  const all = [...groups, ...projects];
-  const logicalHeads = logical.flatMap((g) => [
-    `${padDisplay(LOGICAL_ICON, 2)} ${truncate(g.label, 40)}`,
-    ...g.members.map((r) => simpleHead({ repo: r, parent: null, depth: 1 })),
-  ]);
+function simpleRepoRows(repos: RepoRowFull[]): string[] {
+  // The pinned rows come first, with no heading of their own, so the cursor
+  // starts on the first of them.
+  const pinned: SimpleNode[] = pinnedFirst(repos).map((r) => ({ repo: r, parent: null, depth: 0 }));
+  const nodes = simpleNodes(repos);
   const nameCol = Math.min(
     SIMPLE_NAME_COL_MAX,
-    Math.max(0, ...all.map((n) => displayWidth(simpleHead(n))), ...logicalHeads.map(displayWidth)),
+    Math.max(0, ...[...pinned, ...nodes].map((n) => displayWidth(simpleHead(n)))),
   );
-  const lines: string[] = [];
-  if (groups.length > 0 || logical.length > 0) {
-    lines.push(simpleHeading(t("list_heading_groups")));
-    for (const n of groups) lines.push(simpleRepoRow(n, nameCol));
-    // After the launch: false headers.
-    for (const g of logical) lines.push(...simpleLogicalRows(g, nameCol));
-  }
-  if (projects.length > 0) {
+  const lines = pinned.map((n) => simpleRepoRow(n, nameCol));
+  if (nodes.length > 0) {
     lines.push(simpleHeading(t("list_heading_projects")));
-    for (const n of projects) lines.push(simpleRepoRow(n, nameCol));
+    lines.push(...nodes.map((n) => simpleRepoRow(n, nameCol)));
   }
   return lines;
 }
@@ -292,12 +224,12 @@ interface RepoNameView {
   name: string;
   path: string;
   label: string;
-  launch: number;
+  pin: number;
 }
 
 /**
- * "Studio・Web team" for a project inside a group, else its display
- * name — a seat's own label ("Director") repeats across groups. Unmapped
+ * "Studio・Web team" for a project inside another project's folder, else its
+ * display name — a label of its own ("Director") can repeat. Unmapped
  * sessions show their cwd with $HOME as ~.
  */
 function simpleProjectName(
@@ -312,7 +244,9 @@ function simpleProjectName(
       : t("list_folder_unknown");
   }
   const own = repoDisplayName(repo);
-  const parent = findParentRepo(repo, listed);
+  // A pinned row is no one's parent (simpleNodes leaves it out of the
+  // nesting), so it is not a candidate here either.
+  const parent = findParentRepo(repo, listed.filter((r) => r.pin === 0));
   const parentName = parent ? repoDisplayName(parent) : null;
   return parentName && parentName !== own ? t("list_project_in_parent", { parent: parentName, name: own }) : own;
 }
@@ -389,12 +323,12 @@ function main(): number {
     const wantSessions = !flags.reposOnly;
 
     if (wantRepos) {
-      // launch/label come from schema v3; reposV3Columns() synthesizes the
-      // defaults when this readonly connection meets a v2 cache.
+      // label comes from schema v3; reposAddedColumns() synthesizes the
+      // default when this readonly connection meets a v2 cache.
       const repos = db
         .prepare(
           `SELECT r.name, r.path, r.description, r.command, r.cwd, r.icon,
-                  r.disabled, r.scan_enabled, ${reposV3Columns(db, "r")}, r.custom_json,
+                  r.disabled, r.scan_enabled, ${reposAddedColumns(db, "r")}, r.custom_json,
                   s.is_git, s.branch, s.uncommitted_insertions,
                   s.uncommitted_deletions, s.handoff_count, s.pending_count,
                   s.session_last_at
@@ -404,10 +338,7 @@ function main(): number {
             ORDER BY r.name COLLATE NOCASE ASC`,
         )
         .all() as RepoRowFull[];
-      // defaults.groups_dir: logical groups the last scan matched to these
-      // repos (none when the setting is off).
-      const logical = logicalGroupsOf(groupsFromMeta(getMeta(db, "logical_groups")), repos);
-      lines.push(...simpleRepoRows(repos, logical));
+      lines.push(...simpleRepoRows(repos));
     }
 
     if (wantSessions) {
@@ -447,17 +378,31 @@ function main(): number {
             ORDER BY s.last_activity_at DESC`)
               .all()
       ) as SessionRowFull[];
+      // Which conversations are offered: the folder has to be there, inside
+      // $HOME and outside defaults.hide_sessions_under (ccs-utils
+      // sessionShown). The folders come from the cache, written by the last
+      // scan; the folder's own existence is looked at here, so one that comes
+      // back is listed again at the next launch.
+      let hideUnder: string[] = [];
+      try {
+        const raw = JSON.parse(getMeta(db, "defaults_hide_sessions_under") ?? "[]");
+        if (Array.isArray(raw)) hideUnder = raw.filter((d): d is string => typeof d === "string" && d !== "");
+      } catch {
+        hideUnder = [];
+      }
+      const gate = sessionGate(homedir(), hideUnder);
+      const shown = rows.filter((r) => sessionShown(r.cwd, gate));
       const sessionRows: string[] = [];
       // Labels and nesting for the project column (all enabled repos, the
       // same population as the list's tree).
       const repoViews = db
         .prepare(
-          `SELECT r.name, r.path, ${reposV3Columns(db, "r")}
+          `SELECT r.name, r.path, ${reposAddedColumns(db, "r")}
              FROM repos r WHERE r.disabled = 0
             ORDER BY r.name COLLATE NOCASE ASC`,
         )
         .all() as RepoNameView[];
-      sessionRows.push(...simpleSessionRows(rows, defaultCommand, repoViews));
+      sessionRows.push(...simpleSessionRows(shown, defaultCommand, repoViews));
       // The conversations go under their own heading row (KIND=separator, so
       // bin/ccs moves off it and exits cleanly if it is ever picked).
       if (sessionRows.length > 0) {

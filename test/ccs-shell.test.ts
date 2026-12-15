@@ -26,7 +26,7 @@ import {
   readFile,
   realpath,
 } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -41,6 +41,26 @@ const HOLDER = "INDIGO GROUP LLC.";
 const DELETE_SH = fileURLToPath(new URL("../bin/ccs-delete.sh", import.meta.url));
 
 const UUID = "abcdef01-2345-6789-abcd-ef0123456789";
+
+/** The stub fzf's --listen server (see FAKE_FZF). */
+const FAKE_FZF_LISTEN_JS = fileURLToPath(new URL("./tty/fake_fzf_listen.mjs", import.meta.url));
+
+/**
+ * A Unix socket can be bound here. Where it cannot (a sandbox that refuses
+ * bind), no stub can play fzf's --listen server, so those tests are skipped
+ * instead of failing on the sandbox.
+ */
+function socketsUsable(): string | false {
+  const dir = mkdtempSync(join(tmpdir(), "ccs-sock-probe-"));
+  try {
+    // The server itself answers this: 3 = it could not bind, 4 = it bound and
+    // waited the 0.2 s for a request nobody was going to send.
+    const r = spawnSync(process.execPath, [FAKE_FZF_LISTEN_JS, join(dir, "p.sock"), "0.2"]);
+    return r.status === 3 ? "Unix sockets cannot be bound here" : false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 /**
  * The parent's environment with the language decided here. Nothing that picks
@@ -198,6 +218,52 @@ if [[ -n "\${FAKE_FZF_CALLS:-}" ]]; then printf '%s\\n' "$*" >> "$FAKE_FZF_CALLS
 if [[ "\${1:-}" == "--version" ]]; then echo "\${FAKE_FZF_VERSION} (fake)"; exit 0; fi
 printf '%s\\n' "$@" > "$FAKE_FZF_ARGS"
 rows=$(cat)
+# FAKE_FZF_LABEL: play what a real fzf does while the scan runs behind the
+# list, by the way ccs asked for it. Two paths, the two bin/ccs gives:
+#   --listen (fzf 0.71+): serve the socket, take the one request the scan
+#     sends when it ends, and do what it asks — trigger(<key>) runs what that
+#     key is bound to (a reload), change-list-label(<text>) writes the label
+#     to that file. Needs FAKE_FZF_LISTEN_JS and FAKE_FZF_NODE.
+#   load:transform (an older fzf): run the transform, follow a reload-sync it
+#     answers, run it again on the next load, and write a label it sets.
+if [[ -n "\${FAKE_FZF_LABEL:-}" ]]; then
+  sock="" prev=""
+  for a in "$@"; do
+    [[ "$prev" == "--listen" ]] && { sock="$a"; break; }
+    prev="$a"
+  done
+  if [[ -n "$sock" ]]; then
+    body=$("\${FAKE_FZF_NODE:-node}" "$FAKE_FZF_LISTEN_JS" "$sock" "\${FAKE_FZF_LISTEN_WAIT:-20}") || body=""
+    case "$body" in
+      "change-list-label("*)
+        label="\${body#change-list-label(}"
+        printf '%s\\n' "\${label%)}" > "$FAKE_FZF_LABEL" ;;
+      "trigger("*)
+        key="\${body#trigger(}"; key="\${key%)}"
+        for a in "$@"; do
+          if [[ "$a" == "\${key}:reload("*")" ]]; then
+            cmd="\${a#"\${key}":reload(}"
+            rows=$(eval "\${cmd%)}")
+          fi
+        done ;;
+    esac
+  else
+    for a in "$@"; do
+      [[ "$a" == load:transform:* ]] || continue
+      cmd="\${a#load:transform:}"
+      out=$(eval "$cmd")
+      if [[ "$out" == "reload-sync("*")" ]]; then
+        inner="\${out#reload-sync(}"
+        eval "\${inner%)}" >/dev/null
+        out=$(eval "$cmd")
+      fi
+      if [[ "$out" == "change-list-label("*")" ]]; then
+        label="\${out#change-list-label(}"
+        printf '%s\\n' "\${label%)}" > "$FAKE_FZF_LABEL"
+      fi
+    done
+  fi
+fi
 while IFS= read -r row; do
   if [[ "$(printf '%s' "$row" | cut -f4)" == "$FAKE_FZF_PICK" ]]; then
     printf '%s\\n' "$row"; exit 0
@@ -223,7 +289,7 @@ async function makePickSandbox(): Promise<PickSandbox> {
   await writeFile(join(stubBin, "fzf"), FAKE_FZF, { mode: 0o755 });
   await writeFile(join(stubBin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
 
-  // A group header with one launchable child. The child has NO description,
+  // A parent folder with one project inside it. The child has NO description,
   // so its row has an empty column 2 — the tab-collapse regression case.
   await mkdir(join(sb.home, "studio", "web"), { recursive: true });
   const h = openDb(join(sb.home, ".cache", "ccs", "state.db"));
@@ -242,7 +308,6 @@ async function makePickSandbox(): Promise<PickSandbox> {
     name: "Studio",
     path: join(sb.home, "studio"),
     description: "制作チーム",
-    launch: 0,
     config_hash: "a",
   });
   upsertRepo(h.db, {
@@ -296,11 +361,11 @@ function runPick(
 }
 
 describe("bin/ccs (after the pick)", () => {
-  test("picking a group header launches nothing and exits 0 (--new and mixed mode)", async () => {
+  test("picking a heading row launches nothing and exits 0 (--new and mixed mode)", async () => {
     const sb = await makePickSandbox();
     try {
       for (const args of [["--new"], []]) {
-        const res = runPick(sb, "group:Studio", args);
+        const res = runPick(sb, "separator:-", args);
         assert.equal(res.code, 0, `${args}: ${res.stdout}${res.stderr}`);
         assert.doesNotMatch(res.stdout + res.stderr, /開きます|Launching|Could not parse|Unknown row kind/);
       }
@@ -331,24 +396,26 @@ describe("bin/ccs (after the pick)", () => {
     const sb = await makePickSandbox();
     try {
       const { readFile } = await import("node:fs/promises");
-      // On a group header, a separator or an empty result the key flashes a
-      // one-line reason in the header instead of accepting; any other row is
-      // accepted. The test runs through `bash -c` so a non-POSIX $SHELL cannot
-      // break it.
+      // On a separator row or an empty result the key flashes a one-line
+      // reason in the header instead of accepting; any other row is accepted.
+      // The test runs through `bash -c` so a non-POSIX $SHELL cannot break it.
       const bind = (key: string) =>
         `${key}:transform:bash -c 'case $1 in ` +
-        `group:*) echo "change-header(  ここは見出しです。下の行をえらんでください)" ;; ` +
         `separator:*) echo "change-header(  ここは区切りの行です。上か下の行をえらんでください)" ;; ` +
         `"") echo "change-header(  見つかりません。delete キーで文字を消してください)" ;; ` +
         `*) echo accept ;; esac' _ {4}`;
 
       for (const version of ["0.61.0", "0.70.0"]) {
         await rm(sb.fzfArgs, { force: true });
-        // A group header that still comes back (an fzf that ignores the
+        // A heading row that still comes back (an fzf that ignores the
         // binding): the post-pick check is the safety net and exits quietly.
-        const res = runPick(sb, "group:Studio", ["--new"], version);
+        const res = runPick(sb, "separator:-", ["--new"], version);
         assert.equal(res.code, 0, `fzf ${version}: ${res.stdout}${res.stderr}`);
-        const args = (await readFile(sb.fzfArgs, "utf-8")).split("\n");
+        // Since v0.7.1 each answer starts with the action row and a newline
+        // (the row stays above it): take the row out, then compare.
+        const raw = await readFile(sb.fzfArgs, "utf-8");
+        assert.equal((raw.match(/change-header\(⚙[^\n]*\n {2}ここは区切りの行です/g) ?? []).length, 2, "the row comes first, on enter and double-click");
+        const args = raw.replace(/change-header\(⚙[^\n]*\n/g, "change-header(").split("\n");
         assert.ok(args.includes(bind("enter")), `enter binding expected on fzf ${version}`);
         assert.ok(args.includes(bind("double-click")), `double-click binding expected on fzf ${version}`);
         assert.equal(await exists(sb.claudeLog), false);
@@ -485,6 +552,8 @@ function runSimple(
     FAKE_FZF_ARGS: sb.fzfArgs,
     FAKE_FZF_CALLS: sb.fzfCalls,
     FAKE_FZF_VERSION: opts.fzfVersion ?? "0.74.5",
+    FAKE_FZF_NODE: process.execPath,
+    FAKE_FZF_LISTEN_JS,
     FAKE_CLAUDE_LOG: sb.claudeLog,
     // The label depends on the width. Without this it would follow the terminal
     // the test suite happens to run in (bin/ccs asks /dev/tty).
@@ -506,6 +575,18 @@ function runSimple(
 async function fzfArgs(sb: PickSandbox): Promise<string[]> {
   const { readFile } = await import("node:fs/promises");
   return (await readFile(sb.fzfArgs, "utf-8")).split("\n");
+}
+
+/**
+ * The list's frame warned while fzf was open: either the label it opened with
+ * (the scan ran before the list) or the label fzf's load event set (the scan
+ * ran behind a list from the cache). When it changes is not the point; that
+ * it says so while the list is open is. Run with FAKE_FZF_LABEL = labelFile.
+ */
+async function frameWarned(sb: PickSandbox, labelFile: string): Promise<boolean> {
+  const warn = "  えらぶ  ⚠️ 設定ファイルを読めませんでした";
+  if ((await fzfArgs(sb)).some((x) => x.startsWith(`--list-label=${warn}`))) return true;
+  return (await readOr(labelFile, "")).startsWith(warn);
 }
 
 const isSimpleArgs = (a: string[]) =>
@@ -543,7 +624,7 @@ async function writeReposYml(sb: PickSandbox, uiLine: string | null): Promise<vo
   const defaults = uiLine === null ? "" : `defaults:\n  ${uiLine}\n`;
   await writeFile(
     join(sb.home, ".config", "ccs", "repos.yml"),
-    `version: 1\n${defaults}repos:\n  - name: Studio\n    path: ${join(sb.home, "studio")}\n    launch: false\n  - name: Studio-web\n    path: ${join(sb.home, "studio", "web")}\n`,
+    `version: 1\n${defaults}repos:\n  - name: Studio\n    path: ${join(sb.home, "studio")}\n  - name: Studio-web\n    path: ${join(sb.home, "studio", "web")}\n`,
   );
 }
 
@@ -562,7 +643,12 @@ describe("bin/ccs the list's look (stub fzf)", () => {
       );
       assert.ok(a.some((x) => x.startsWith("ctrl-r:")), "ctrl-r reloads the list");
       assert.ok(!a.some((x) => x.includes("--ui")), "nothing passes a look on");
-      assert.ok(a.some((x) => x.startsWith("enter:transform:") && x.includes("change-header(  ここは見出しです")));
+      // Since v0.7.1 the answer starts with the action row and a newline, so
+      // the argument spans two lines of the file.
+      assert.ok(
+        a.some((x, i) => x.startsWith("enter:transform:") && x.includes("change-header(⚙") && (a[i + 1] ?? "").startsWith("  ここは区切りの行です")),
+        a.filter((x) => x.startsWith("enter:")).join("\n"),
+      );
       assert.ok(a.includes("change:first"));
       assert.equal(res.stdout, "🚀 Claude Code を開きます（~/studio/web）\n");
       assert.equal(res.stderr, "");
@@ -642,6 +728,26 @@ describe("bin/ccs the list's look (stub fzf)", () => {
     }
   });
 
+  test("a pinned row opens with its own command, in its own folder", async () => {
+    const sb = await makePickSandbox();
+    try {
+      const h = openDb(join(sb.home, ".cache", "ccs", "state.db"));
+      upsertRepo(h.db, {
+        name: "zz-global", path: sb.home, label: "Claude code global", command: "claude global",
+        description: "", cwd: null, tags_json: "[]", icon: "📁", disabled: 0, scan_enabled: 1,
+        custom_json: "{}", pin: 1, config_hash: "p",
+      });
+      h.close();
+      const res = runSimple(sb, "new:zz-global", ["--no-scan"]);
+      assert.equal(res.code, 0, res.stderr);
+      const { readFile } = await import("node:fs/promises");
+      // The stub claude writes "<cwd>|<arguments>".
+      assert.equal((await readFile(sb.claudeLog, "utf-8")).trim(), `${sb.home}|global`);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
   test("a defaults_ui left in the cache by an older version changes nothing", async () => {
     const sb = await makePickSandbox();
     try {
@@ -699,9 +805,12 @@ describe("bin/ccs the list's look (stub fzf)", () => {
     const sb = await makePickSandbox();
     try {
       await writeReposYml(sb, "ui: fancy");
-      const res = runSimple(sb, "none", []);
+      const labelFile = join(sb.root, "fzf-label.txt");
+      // The older fzf's path (fzf's own load event). The socket path of a
+      // 0.71+ fzf is covered by "the socket tells the open list ..." below.
+      const res = runSimple(sb, "none", [], { fzfVersion: "0.70.0", env: { FAKE_FZF_LABEL: labelFile } });
       assert.equal(res.code, 0, res.stderr);
-      assert.ok((await fzfArgs(sb)).some((x) => x.startsWith("--list-label=  えらぶ  ⚠️ 設定ファイルを読めませんでした")));
+      assert.ok(await frameWarned(sb, labelFile), (await fzfArgs(sb)).filter((x) => x.startsWith("--list-label")).join("\n"));
       assert.match(
         res.stderr,
         /設定ファイル（~\/\.config\/ccs\/repos\.yml）を読めなかったので、前の一覧を出しました。[^\n]*\n {4}\[ccs-scan\] fatal: .*repos\.yml: defaults\.ui は simple にしてください（いまの値: "fancy"）$/m,
@@ -730,15 +839,9 @@ describe("bin/ccs the list's look (stub fzf)", () => {
       await mkdir(stubBin, { recursive: true });
       await writeFile(join(stubBin, "fzf"), FAKE_FZF, { mode: 0o755 });
       await writeFile(join(stubBin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
-      // A cache with only a group header: nothing launchable.
+      // A cache with no project in it at all: nothing to open.
       await mkdir(join(sb.home, "studio"), { recursive: true });
-      const h = openDb(join(sb.home, ".cache", "ccs", "state.db"));
-      upsertRepo(h.db, {
-        name: "Studio", path: join(sb.home, "studio"), description: "", command: "claude",
-        cwd: null, tags_json: "[]", icon: "📁", disabled: 0, scan_enabled: 1, custom_json: "{}",
-        launch: 0, config_hash: "a",
-      });
-      h.close();
+      openDb(join(sb.home, ".cache", "ccs", "state.db")).close();
       const psb: PickSandbox = {
         ...sb,
         stubBin,
@@ -764,7 +867,21 @@ describe("bin/ccs the list's look (stub fzf)", () => {
     try {
       await mkdir(join(sb.home, ".config", "ccs"), { recursive: true });
       await writeFile(join(sb.home, ".config", "ccs", "repos.yml"), "version: 2\nrepos: []\n");
-      const res = runSimple(sb, "none", []);
+      const labelFile = join(sb.root, "fzf-label.txt");
+      // The cache from makePickSandbox: the list opens on it and the scan
+      // runs behind it. On the older fzf's path (fzf's own load event); the
+      // socket path is covered by "the socket tells the open list ..." below.
+      let res = runSimple(sb, "none", [], { fzfVersion: "0.70.0", env: { FAKE_FZF_LABEL: labelFile } });
+      assert.equal(res.code, 0, res.stderr);
+      assert.ok(await frameWarned(sb, labelFile), (await fzfArgs(sb)).filter((x) => x.startsWith("--list-label")).join("\n"));
+      assert.match(
+        res.stderr,
+        /設定ファイル（~\/\.config\/ccs\/repos\.yml）を読めなかったので、前の一覧を出しました。下の行を直してから、もう一度 ccs と打ってください。\n {4}\[ccs-scan\] fatal: .*repos\.yml: version: 2 は使えません（使えるのは 1 だけです）$/m,
+      );
+      assert.doesNotMatch(res.stderr, /continuing with stale DB|scan failed/);
+      // --refresh: the scan runs first and the list opens with the warning.
+      await rm(labelFile, { force: true });
+      res = runSimple(sb, "none", ["--refresh"], { env: { FAKE_FZF_LABEL: labelFile } });
       assert.equal(res.code, 0, res.stderr);
       assert.ok((await fzfArgs(sb)).some((x) => x.startsWith("--list-label=  えらぶ  ⚠️ 設定ファイルを読めませんでした")));
       assert.match(
@@ -772,6 +889,37 @@ describe("bin/ccs the list's look (stub fzf)", () => {
         /設定ファイル（~\/\.config\/ccs\/repos\.yml）を読めなかったので、前の一覧を出しました。下の行を直してから、もう一度 ccs と打ってください。\n {4}\[ccs-scan\] fatal: .*repos\.yml: version: 2 は使えません（使えるのは 1 だけです）$/m,
       );
       assert.doesNotMatch(res.stderr, /continuing with stale DB|scan failed/);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("the socket tells the open list that the scan behind it failed (fzf 0.71+)", {
+    skip: socketsUsable(),
+  }, async () => {
+    const sb = await makePickSandbox();
+    try {
+      await mkdir(join(sb.home, ".config", "ccs"), { recursive: true });
+      await writeFile(join(sb.home, ".config", "ccs", "repos.yml"), "version: 2\nrepos: []\n");
+      const labelFile = join(sb.root, "fzf-label.txt");
+      const res = runSimple(sb, "none", [], { env: { FAKE_FZF_LABEL: labelFile } });
+      assert.equal(res.code, 0, res.stderr);
+      const a = await fzfArgs(sb);
+      // The list was opened the socket way, and nothing let the socket run
+      // commands of its own (--listen-unsafe).
+      assert.ok(a.includes("--listen"), a.join("\n"));
+      assert.ok(!a.some((x) => x.startsWith("--listen-unsafe")), a.join("\n"));
+      assert.ok(!a.some((x) => x.startsWith("load:transform:")), "the socket path takes over from the load event");
+      // The label came through the socket, not in the arguments fzf opened with.
+      assert.ok(
+        (await readOr(labelFile, "")).startsWith("  えらぶ  ⚠️ 設定ファイルを読めませんでした"),
+        `through the socket: ${JSON.stringify(await readOr(labelFile, ""))}`,
+      );
+      assert.ok(!a.some((x) => x.startsWith("--list-label=  えらぶ  ⚠️")), "not in the arguments it opened with");
+      assert.match(
+        res.stderr,
+        /設定ファイル（~\/\.config\/ccs\/repos\.yml）を読めなかったので、前の一覧を出しました。/,
+      );
     } finally {
       await sb.cleanup();
     }

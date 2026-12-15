@@ -794,8 +794,47 @@ function keysInBash(): Used {
 
 // The texts that go into fzf actions (change-header(...), a single-quoted echo,
 // and, for the three Enter answers, a double-quoted echo inside bash -c '…').
-const FZF_ACTION_KEYS = ["list_copied_cmd", "list_copied_id", "list_no_repo_delete", "list_on_group", "list_on_separator", "list_no_match"];
-const IN_BASH_C = ["list_on_group", "list_on_separator", "list_no_match"];
+const FZF_ACTION_KEYS = [
+  "list_copied_cmd",
+  "list_copied_id",
+  "list_no_repo_delete",
+  "list_on_separator",
+  "list_no_match",
+  // v0.7.1: the action row and what ccs-actions.sh puts in change-header,
+  // change-preview-label and the flash on the guide line.
+  "list_action_settings",
+  "list_action_help",
+  "list_action_settings_label",
+  "list_action_help_label",
+  "list_action_lang_locked",
+  "list_action_lang_failed",
+  "list_guide_enter",
+  "list_toggle_update",
+  "list_toggle_row",
+];
+
+/** Cells a terminal (and fzf) gives the text: East Asian Wide and Fullwidth take 2. */
+function cells(text: string): number {
+  let n = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const wide =
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0x303e) ||
+      (cp >= 0x3041 && cp <= 0x33ff) ||
+      (cp >= 0x3400 && cp <= 0x4dbf) ||
+      (cp >= 0x4e00 && cp <= 0x9fff) ||
+      (cp >= 0xa000 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe30 && cp <= 0xfe4f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6);
+    n += wide ? 2 : 1;
+  }
+  return n;
+}
+const IN_BASH_C = ["list_on_separator", "list_no_match"];
 
 describe("the string tables", () => {
   const en = readTable("en");
@@ -831,7 +870,7 @@ describe("the string tables", () => {
     // The reader found what it should: a fair number, and known ones from
     // several modules and both import forms (t, t as tr).
     assert.ok(used.keys.size >= 80, `keys found in TS: ${used.keys.size}`);
-    for (const k of ["card_repo_title", "list_heading_groups", "cfg_language_unknown", "time_just_now", "time_month_names", "note_key_not_settable"]) {
+    for (const k of ["card_repo_title", "list_heading_projects", "cfg_language_unknown", "time_just_now", "time_month_names", "note_key_not_settable"]) {
       assert.ok(used.keys.has(k), `the reader sees ${k}`);
     }
     const missing = [...used.keys].filter(([k]) => !en.values.has(k)).map(([k, at]) => `${k} (${at})`);
@@ -847,6 +886,25 @@ describe("the string tables", () => {
     }
     const missing = [...used.keys].filter(([k]) => !en.values.has(k)).map(([k, at]) => `${k} (${at})`);
     assert.deepEqual(missing, []);
+  });
+
+  test("each <key>_width is the width of <key>'s text, in both languages (v0.7.1)", () => {
+    const wrong: string[] = [];
+    let seen = 0;
+    for (const [lang, table] of [
+      ["en", en],
+      ["ja", ja],
+    ] as const) {
+      for (const [key, value] of table.values) {
+        if (!key.endsWith("_width")) continue;
+        seen++;
+        const base = table.values.get(key.slice(0, -"_width".length));
+        if (base === undefined) wrong.push(`${lang} ${key}: no text for it`);
+        else if (String(cells(base.trim())) !== value.trim()) wrong.push(`${lang} ${key}=${value}, the text is ${cells(base.trim())} cells: ${base}`);
+      }
+    }
+    assert.ok(seen >= 12, `width keys found: ${seen}`);
+    assert.deepEqual(wrong, []);
   });
 
   test("texts that go into fzf actions hold no ASCII ( ) or ' in either language", () => {
@@ -903,7 +961,7 @@ describe("--json answers are the same in Japanese and English", () => {
       await writeFile(
         box.reposYml,
         `version: 1\ndefaults:\n  update_check: false\nrepos:\n  - name: one\n    path: ~/proj/one\n    description: made-up project\n` +
-          `  - name: team\n    path: ~/team\n    launch: false\n  - name: web\n    path: ~/team/web\n  - name: gone\n    path: ~/nowhere\n`,
+          `  - name: team\n    path: ~/team\n  - name: web\n    path: ~/team/web\n  - name: gone\n    path: ~/nowhere\n`,
       );
       await conversation(box, "00000001-1111-4222-8333-444444444444", join(box.home, "proj", "one"), 30, "made-up first words");
       await conversation(box, "00000002-1111-4222-8333-444444444444", join(box.home, "team", "web"), 90, "made-up other words");
@@ -969,7 +1027,7 @@ interface Texts {
 
 const EXPECT: Record<Lang, Texts> = {
   en: {
-    heading: ["Groups", "Projects"],
+    heading: ["Projects"],
     label: "Pick",
     inputLabel: "Search",
     updateNote: "[ccs] ccs v9.9.9 is out (you have v",
@@ -981,7 +1039,7 @@ const EXPECT: Record<Lang, Texts> = {
     times: ["just now", "5 min ago", "Oct 9", "Oct 9, 2025"],
   },
   ja: {
-    heading: ["グループ", "プロジェクト"],
+    heading: ["プロジェクト"],
     label: "えらぶ",
     inputLabel: "さがす",
     updateNote: "[ccs] 新しい ccs v9.9.9 が出ています（いまは v",
@@ -1010,7 +1068,7 @@ describe("representative texts in both languages", () => {
         await mkdir(join(box.home, "team", "web"), { recursive: true });
         await writeFile(
           box.reposYml,
-          `version: 1\nrepos:\n  - name: one\n    path: ~/proj/one\n  - name: team\n    path: ~/team\n    launch: false\n  - name: web\n    path: ~/team/web\n`,
+          `version: 1\nrepos:\n  - name: one\n    path: ~/proj/one\n  - name: team\n    path: ~/team\n  - name: web\n    path: ~/team/web\n`,
         );
         // A newer version in the update cache, checked just now: read at
         // start, no request made (stdout is not a terminal).

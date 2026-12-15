@@ -12,6 +12,12 @@
  *    suggested;
  *  - the other skipped line (shell metacharacters in the path) and append's
  *    malformed line write those characters as JSON escapes too;
+ *  - append (the lines the picker hands back) skips a line whose name or path
+ *    has one of them or a C0 control, with one
+ *    `[ccs-init] selected line skipped (...)` line each (JSON escapes), and
+ *    adds the other lines. When no line is left it prints the
+ *    nothing-selected line and leaves repos.yml as it was. It exits 0 either
+ *    way;
  *  - the preview draws an unknown `custom` key like a name: each run of them
  *    becomes one space, a key made of nothing else is `?`, and a key longer
  *    than 40 characters is cut to 40 with an ellipsis;
@@ -32,6 +38,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parse as parseYaml } from "yaml";
 
 const CCS_BIN = process.env.CCS_TEST_BIN ?? fileURLToPath(new URL("../bin/ccs", import.meta.url));
 const BIN_DIR = dirname(CCS_BIN);
@@ -76,9 +83,15 @@ function yq(s: string): string {
   return `"${out}"`;
 }
 
+/**
+ * Writes the candidate rows it got to $FAKE_FZF_ROWS. With $FAKE_FZF_PICK set
+ * it hands back that file as the selection (exit 0); otherwise it is cancelled
+ * (exit 130), so nothing is appended.
+ */
 const FAKE_FZF = `#!/usr/bin/env bash
 if [[ "\${1:-}" == "--version" ]]; then echo "0.65.0 (fake)"; exit 0; fi
 cat > "$FAKE_FZF_ROWS"
+if [[ -n "\${FAKE_FZF_PICK:-}" ]]; then cat "$FAKE_FZF_PICK"; exit 0; fi
 exit 130
 `;
 
@@ -144,10 +157,10 @@ interface Result {
   stderr: string;
 }
 
-function run(box: Box, args: string[], lang?: Lang): Result {
+function run(box: Box, args: string[], lang?: Lang, extra: NodeJS.ProcessEnv = {}): Result {
   const res = spawnSync("bash", [CCS_BIN, ...args], {
     encoding: "utf-8",
-    env: envFor(box, lang ? { CCS_LANG: lang } : {}),
+    env: envFor(box, { ...(lang ? { CCS_LANG: lang } : {}), ...extra }),
     cwd: box.root,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -204,16 +217,25 @@ async function gitRepo(box: Box, rel: string): Promise<string> {
 
 const BASE_YML = "version: 1\nrepos:\n  - name: base\n    path: ~/base\n";
 /** The heads of the skipped lines, as bin/ccs-lang-<lang>.txt has them (init_skip_*). */
-const HEADS: Record<Lang, { inThePath: string; shellMeta: string; malformed: string }> = {
+const HEADS: Record<
+  Lang,
+  { inThePath: string; shellMeta: string; malformed: string; controlLine: string; nothing: string; added: (n: number) => RegExp }
+> = {
   en: {
     inThePath: "[ccs-init] skipped (control or text-direction characters in the path): ",
     shellMeta: "[ccs-init] skipped (shell metacharacters in the path): ",
     malformed: "[ccs-init] malformed candidate line skipped: ",
+    controlLine: "[ccs-init] selected line skipped (control or text-direction characters in the name or path): ",
+    nothing: `[ccs-init] nothing selected ${ch(0x2014)} repos.yml unchanged`,
+    added: (n) => new RegExp(`^\\[ccs-init\\] added ${n} repo\\(s\\) to .*repos\\.yml$`),
   },
   ja: {
     inThePath: "[ccs-init] 飛ばしました（パスに制御文字か向きを変える文字があります）: ",
     shellMeta: "[ccs-init] 飛ばしました（パスにシェルの記号があります）: ",
     malformed: "[ccs-init] 形の崩れた候補の行を飛ばしました: ",
+    controlLine: "[ccs-init] えらばれた行を飛ばしました（名前かパスに制御文字か向きを変える文字があります）: ",
+    nothing: "[ccs-init] 何もえらばれなかったので、repos.yml は変えていません",
+    added: (n) => new RegExp(`^\\[ccs-init\\] .*repos\\.yml にリポジトリを ${n} 件足しました$`),
   },
 };
 
@@ -329,6 +351,146 @@ describe("ccs-init append with a line without a tab", () => {
         assert.ok(bad[0].includes(`x${esc(0x85)}y${esc(0x202e)}z${esc(0x7f)}w`), `${lang}: ${bad[0]}`);
         assert.doesNotMatch(res.stderr, RAW, `${lang}: nothing raw on stderr`);
         assert.equal(await readFile(box.reposYml, "utf-8"), BASE_YML, lang);
+      }
+    } finally {
+      await box.cleanup();
+    }
+  });
+});
+
+/** A whole stdin line as the skipped line writes it: JSON, with DEL, C1 and the marks as escapes. */
+function asEscapedLine(line: string): string {
+  return JSON.stringify(line).replace(new RegExp(RAW.source, "g"), (c) => esc(c.charCodeAt(0)));
+}
+
+/** name, path, and the one character that should get the line skipped. */
+const CONTROL_LINES: readonly (readonly [string, string, number])[] = [
+  [`a${RLO}b`, "~/w/n0", 0x202e],
+  [`c${ch(0x2066)}d`, "~/w/n1", 0x2066],
+  [`e${ch(0x61c)}f`, "~/w/n2", 0x61c],
+  [`g${ch(0x1b)}h`, "~/w/n3", 0x1b],
+  ["p0", `~/w/x${NEL}y`, 0x85],
+  ["p1", `~/w/x${ch(0x9b)}y`, 0x9b],
+  ["p2", `~/w/x${DEL}y`, 0x7f],
+  ["p3", `~/w/x${ch(0x200f)}y`, 0x200f],
+];
+/** Lines that go in: plain, a ZWJ emoji in the name, a VS16 emoji in the path. */
+const GOOD_LINES: readonly (readonly [string, string])[] = [
+  ["good", "~/w/good"],
+  [`fam${ZWJ_FAMILY}`, "~/w/zwj"],
+  ["heart", `~/w/${HEART_VS16}b`],
+];
+
+function reposOf(text: string): { name: string; path: string }[] {
+  const doc = parseYaml(text) as { repos: { name: string; path: string }[] };
+  return doc.repos.map((r) => ({ name: r.name, path: r.path }));
+}
+
+describe("ccs-init append with a tab line whose name or path has control or text-direction characters", () => {
+  test("each such line is skipped with one line on stderr (escapes, nothing raw); the other lines go in; exit 0", async () => {
+    const box = await makeBox();
+    try {
+      await mkdir(join(box.home, "base"));
+      for (const lang of LANGS) {
+        await writeFile(box.reposYml, BASE_YML);
+        // Good and bad lines mixed, so a skip does not stop the lines after it.
+        const lines: string[] = [];
+        for (let i = 0; i < Math.max(CONTROL_LINES.length, GOOD_LINES.length); i++) {
+          if (CONTROL_LINES[i]) lines.push(`${CONTROL_LINES[i][0]}\t${CONTROL_LINES[i][1]}`);
+          if (GOOD_LINES[i]) lines.push(`${GOOD_LINES[i][0]}\t${GOOD_LINES[i][1]}`);
+        }
+        const res = append(box, lines.join("\n") + "\n", lang);
+        assert.equal(res.code, 0, `${lang}: ${res.stderr}`);
+
+        const skipped = linesStarting(res.stderr, HEADS[lang].controlLine);
+        assert.equal(skipped.length, CONTROL_LINES.length, `${lang}: ${res.stderr}`);
+        for (const [name, path, code] of CONTROL_LINES) {
+          const want = HEADS[lang].controlLine + asEscapedLine(`${name}\t${path}`);
+          assert.ok(skipped.includes(want), `${lang}: ${JSON.stringify(want)} in ${JSON.stringify(skipped)}`);
+          assert.ok(want.includes(esc(code)), `${lang}: U+${code.toString(16)} written as an escape`);
+        }
+        assert.doesNotMatch(res.stderr, RAW, `${lang}: nothing raw on stderr`);
+        assert.ok(!res.stderr.includes(ch(0x1b)), `${lang}: no raw ESC on stderr`);
+        assert.deepEqual(linesStarting(res.stderr, HEADS[lang].malformed), [], lang);
+        assert.ok(!res.stderr.includes(HEADS[lang].nothing), lang);
+        const added = res.stderr.split("\n").filter((l) => HEADS[lang].added(GOOD_LINES.length).test(l));
+        assert.equal(added.length, 1, `${lang}: ${res.stderr}`);
+
+        const text = await readFile(box.reposYml, "utf-8");
+        assert.deepEqual(
+          reposOf(text),
+          [{ name: "base", path: "~/base" }, ...GOOD_LINES.map(([name, path]) => ({ name, path }))],
+          `${lang}: ${text}`,
+        );
+        assert.doesNotMatch(text, RAW, `${lang}: repos.yml has none of them raw`);
+        assert.ok(!text.includes(ch(0x1b)), lang);
+        for (const [, , code] of CONTROL_LINES) {
+          assert.ok(!text.toLowerCase().includes(esc(code)), `${lang}: repos.yml has no escape of U+${code.toString(16)}`);
+        }
+      }
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("when every line is skipped: repos.yml and its folder untouched, the nothing-selected line, exit 0", async () => {
+    const box = await makeBox();
+    try {
+      await mkdir(join(box.home, "base"));
+      const configDir = dirname(box.reposYml);
+      for (const lang of LANGS) {
+        await writeFile(box.reposYml, BASE_YML);
+        const before = (await readdir(configDir)).sort();
+        // One malformed line too: it is skipped with its own line, and it does not count as selected.
+        const input = [...CONTROL_LINES.map(([n, p]) => `${n}\t${p}`), `x${RLO}y`].join("\n") + "\n";
+        const res = append(box, input, lang);
+        assert.equal(res.code, 0, `${lang}: ${res.stderr}`);
+        assert.equal(linesStarting(res.stderr, HEADS[lang].controlLine).length, CONTROL_LINES.length, `${lang}: ${res.stderr}`);
+        assert.deepEqual(
+          linesStarting(res.stderr, HEADS[lang].malformed),
+          [HEADS[lang].malformed + asEscapedLine(`x${RLO}y`)],
+          lang,
+        );
+        assert.equal(res.stderr.split("\n").filter((l) => l === HEADS[lang].nothing).length, 1, `${lang}: ${res.stderr}`);
+        assert.equal(res.stderr.split("\n").filter((l) => HEADS[lang].added(0).test(l)).length, 0, lang);
+        assert.doesNotMatch(res.stderr, RAW, `${lang}: nothing raw on stderr`);
+        assert.ok(!res.stderr.includes(ch(0x1b)), `${lang}: no raw ESC on stderr`);
+        assert.equal(await readFile(box.reposYml, "utf-8"), BASE_YML, `${lang}: repos.yml unchanged`);
+        assert.deepEqual((await readdir(configDir)).sort(), before, `${lang}: no backup or temp file left`);
+      }
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("through `ccs init --auto-discover`: the selection fzf hands back goes through the same check", async () => {
+    const box = await makeBox();
+    try {
+      await mkdir(join(box.home, "base"));
+      await gitRepo(box, "w/plain");
+      const pick = join(box.root, "fzf-pick.txt");
+      // fzf only hands back rows it was given, so this stands in for a picker that does not.
+      await writeFile(pick, `plain\t~/w/plain\na${RLO}b\t~/w/other\nq\t~/w/x${NEL}y\n`);
+      for (const lang of LANGS) {
+        await writeFile(box.reposYml, BASE_YML);
+        const res = run(box, ["init", "--auto-discover"], lang, { FAKE_FZF_PICK: pick });
+        assert.equal(res.code, 0, `${lang}: ${res.stderr}`);
+        const skipped = linesStarting(res.stderr, HEADS[lang].controlLine);
+        assert.deepEqual(
+          skipped.sort(),
+          [`a${RLO}b\t~/w/other`, `q\t~/w/x${NEL}y`].map((l) => HEADS[lang].controlLine + asEscapedLine(l)).sort(),
+          `${lang}: ${res.stderr}`,
+        );
+        assert.equal(res.stderr.split("\n").filter((l) => HEADS[lang].added(1).test(l)).length, 1, `${lang}: ${res.stderr}`);
+        assert.doesNotMatch(res.stderr, RAW, `${lang}: nothing raw on stderr`);
+        assert.deepEqual(
+          reposOf(await readFile(box.reposYml, "utf-8")),
+          [
+            { name: "base", path: "~/base" },
+            { name: "plain", path: "~/w/plain" },
+          ],
+          lang,
+        );
       }
     } finally {
       await box.cleanup();

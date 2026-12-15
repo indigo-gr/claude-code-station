@@ -21,7 +21,7 @@ defaults:                     # 全リポジトリの既定（任意）
   language: ja                # 人向けの文の言語（v0.6.0〜・auto / ja / en）
   terminal: terminal          # ccs open --new-window で開く端末のアプリ（v0.5.0〜）
   update_check: false         # 更新の知らせを止める（v0.5.0〜）
-  groups_dir: ~/groups        # 外のグループの定義を読むフォルダ（v0.5.0〜・既定は off）
+  action_row: false           # 一覧の上の操作の行を隠す（v0.7.1〜）
 repos:                        # リポジトリ定義の配列（必須・1 件以上）
   - name: Example Project
     path: ~/projects/example
@@ -38,7 +38,8 @@ repos:                        # リポジトリ定義の配列（必須・1 件�
 | `defaults.language` | string | — | `"auto"` | v0.6.0〜。人向けの文の言語。`auto`・`ja`・`en`（`auto` と空は未指定 = OS の locale で決める）。知らない値は 1 行の警告で飛ばす（エラーにしない）。`--lang=` と `CCS_LANG` が勝つ（`i18n.md` の 2） |
 | `defaults.terminal` | string | — | 未指定 | v0.5.0〜。`ccs open --new-window` で開く端末のアプリ。`terminal`（macOS のターミナル）だけ（iTerm2 は確かめてから足す）。ほかの値はエラー。空（YAML の null）は未指定。macOS だけで使う（`machine-interface.md` の 4.5） |
 | `defaults.update_check` | boolean | — | `true` | v0.5.0〜。`false` で更新の確認と知らせを止める（`CCS_NO_UPDATE_CHECK` と同じ）。真偽値だけ（`"false"` などの文字列はエラー）。空（YAML の null）は未指定 |
-| `defaults.groups_dir` | string | — | 未指定（off） | v0.5.0〜。外のグループの定義（`*.json`）を読むフォルダ。`~` を展開する。`$HOME` の下・シェルのメタ文字不可。ccs はこのフォルダに書かない（`machine-interface.md` の 5 章）。空（YAML の null）は未指定。`config get` の人向けの行では `path` と同じく制御文字と向きを変える文字を空白に置き換える（`--json` は書いたまま） |
+| `defaults.hide_sessions_under` | string[] | — | 空（何も隠さない） | v0.7.1〜。この下のフォルダで交わした会話を、一覧と `sessions --json` に出さない。`~` を展開する。`$HOME` の下・シェルのメタ文字不可。文字列 1 つではなく一覧で書く（空の一覧・YAML の null は未指定）。会話のファイルとキャッシュの行は消さない。隠す場所の比べは、書いたままのパスと `realpath` の両方（`~/w` は `~/w-2` に当たらない）。`$HOME` の中に書かれた cwd は、`$HOME` の外を指すリンクを通っていても出す（ccs はそのフォルダへ移って開ける） |
+| `defaults.action_row` | boolean | — | `true` | v0.7.1〜。一覧の上の操作の行（設定・言語・ヘルプ）。`false` で隠す（F1・F2・F3 は隠しても効く）。真偽値だけ（`"false"` などの文字列はエラー）。空（YAML の null）は未指定 |
 | `repos` | array | ✅ | — | 1 件以上の項目（下の表） |
 
 トップレベルの未知のキーは、標準エラーに `[ccs] unknown key "<key>" in top-level (ignored)` を出して無視する。
@@ -56,15 +57,14 @@ repos:                        # リポジトリ定義の配列（必須・1 件�
 | `disabled` | bool | — | `false` | true なら一覧に出さず、状態も走査しない。真偽値のみ（v0.5.0〜。`"false"` などの文字列はエラー） |
 | `scan` | bool | — | `true` | false なら状態の走査をしない（git でないフォルダや、Claude Code を起こさない項目）。真偽値のみ（v0.5.0〜。文字列はエラー） |
 | `icon` | string | — | `📁` | 行に出すアイコン（絵文字 1 文字を勧める）。空（YAML の null）は未指定（v0.5.0〜） |
-| `launch` | bool | — | `true` | false なら表示だけのグループ見出し（行の種類 `group:<name>`）。Enter で起動しない・バッジなし・状態を走査しない。`command`/`cwd` は使われない。`path` の中のリポがこの下に並ぶ。真偽値のみ（`"false"` などの文字列はエラー） |
 | `label` | string | — | `""` | 新規起動の行・`‹親›` の表示・プレビューの見出しに `name` の代わりに出す名前。表示専用（シェルのメタ文字は可、制御文字は表示の時に空白に置き換える）。空（YAML の null）は未指定。空・空白だけなら `name` を出す |
-| `lead` | bool | — | `false` | true ならグループの統括。同じ親の下の兄弟の中で一番上に並ぶ（トップレベルの並びは変えない）。`ui: simple` では 👑 で出る。真偽値のみ（`"true"` などの文字列はエラー） |
+| `pin` | bool | — | `false` | v0.7.1〜。true なら一覧の一番上（「プロジェクト」の見出しより前）に、`repos.yml` に書いた順で出す。見出しは付かない。入れ子の親にも子にもしない（その `path` の中の項目は、この項目が無い時と同じ親に付く）。前の会話の行は今までどおり出る。真偽値のみ（`"true"` などの文字列はエラー） |
 | `custom` | object | — | `{}` | 外部システム連携の情報。任意のキーと値（後述）。ほかの道具が自分の値を置く場所 |
 
-\* ccs の検証が `path` を必ず求めるのは `launch: false` の項目だけ（無いとエラー）。契約では、ほかの項目でも `path` を必ず書く（ほかの道具は `path` の無い項目を読めない）。`version: 1` の間は、`path` を省いた `launch: true` の項目もエラーにせず今のまま読む（今の動き: 読む時は何も言わず、起動の時に「`$HOME` の外」の警告を出して、いまいるフォルダで開く）。
+\* ccs の検証は `path` を必ずは求めない。契約では必ず書く（ほかの道具は `path` の無い項目を読めない）。`version: 1` の間は、`path` を省いた項目もエラーにせず今のまま読む（今の動き: 読む時は何も言わず、起動の時に「`$HOME` の外」の警告を出して、いまいるフォルダで開く）。
 
 - `repos[i]` がマッピングでなければエラー。項目の中の未知のキーは、標準エラーに `[ccs] unknown key "<key>" in repos[<i>] (ignored)` を出して無視する
-- `disabled`・`scan` は真偽値で書く（v0.4 までの本体は値を真偽に丸め、`"false"` と書くと true になった。v0.5.0 から `launch`・`lead` と同じくエラーにする）
+- `disabled`・`scan` は真偽値で書く（v0.4 までの本体は値を真偽に丸め、`"false"` と書くと true になった。v0.5.0 からエラーにする）
 - `description`・`icon` は文字列で書く（本体は値を文字列にする。YAML の null は v0.5.0 から未指定として扱う）
 
 ### `custom` フィールド（外部システム連携）
@@ -135,20 +135,20 @@ repos:
 | `defaults.ui` は `simple`（v0.6.0 から。`classic` は警告で `simple` にする） | エラー | `<repos.yml>: defaults.ui must be simple (got "fancy")` |
 | `defaults.terminal` は `terminal` だけ（v0.5.0〜） | エラー | `<repos.yml>: defaults.terminal must be one of terminal (got "x")` |
 | `defaults.update_check` は真偽値のみ（v0.5.0〜） | エラー | `<repos.yml>: defaults.update_check must be true or false (got "false")` |
-| `defaults.groups_dir` は文字列・`$HOME` の下・シェルのメタ文字不可（v0.5.0〜） | エラー | `<repos.yml>: defaults.groups_dir "/etc" is outside $HOME (security)` |
+| `defaults.action_row` は真偽値のみ（v0.7.1〜） | エラー | `<repos.yml>: defaults.action_row must be true or false (got "false")` |
 | 解決した既定のコマンド（`defaults.command` / `CCS_CMD` / `CCR_CMD` 由来）にシェルのメタ文字不可 | エラー | `<repos.yml>: defaults.command (resolved from defaults.command / CCS_CMD / CCR_CMD) contains shell metacharacter(s): "..."` |
 | `repos` は 1 件以上の配列 | エラー | `<repos.yml>: repos must be a non-empty array` |
 | `name` は空でない文字列 | エラー | `<repos.yml>: repos[0].name is required and must be a non-empty string` |
 | `name` にシェルのメタ文字・制御文字不可（`SHELL_METACHARS`。`path`/`cwd`/`command` と同じ） | エラー | `<repos.yml>: repos[0].name contains shell metacharacter(s) or control char(s): "..."` |
 | `name` は一意 | エラー | `<repos.yml>: duplicate name "foo" at indexes [0, 2]` |
-| `launch` は真偽値のみ | エラー | `<repos.yml>: repos[0].launch must be true or false (got "false")` |
-| `launch: false` は `path` 必須 | エラー | `<repos.yml>: repos[0].path is required when launch is false` |
 | `path`・`cwd`・`command` は文字列 | エラー | `<repos.yml>: repos[0].path must be a string` |
 | `path`・`cwd` は `$HOME` の下（書いたままの形と、実在する時はシンボリックリンクを解いた先の両方） | エラー | `<repos.yml>: repos[0].path "/etc/foo" is outside $HOME (security)` |
 | `path`・`cwd`（展開した後）・`command`（継いだ値を含む）にシェルのメタ文字不可 | エラー | `<repos.yml>: repos[0].command contains shell metacharacter(s): "claude;..."` |
 | `path` が無い（`disabled: true` の時は確かめない） | 警告 | `[ccs] path not found: ~/projects/foo (repos[0] "foo") — set disabled: true to silence` |
 | `label` は文字列のみ（空の `label:` = YAML の null は未指定） | エラー | `<repos.yml>: repos[0].label must be a string` |
-| `lead` は真偽値のみ | エラー | `<repos.yml>: repos[0].lead must be true or false (got "true")` |
+| `pin` は真偽値のみ（v0.7.1〜） | エラー | `<repos.yml>: repos[0].pin must be true or false (got "true")` |
+| `defaults.hide_sessions_under` は文字列の一覧（v0.7.1〜） | エラー | `<repos.yml>: defaults.hide_sessions_under must be a list of folder paths` |
+| `defaults.hide_sessions_under` の各パスは `$HOME` の下・シェルのメタ文字不可 | エラー | `<repos.yml>: defaults.hide_sessions_under "/etc" is outside $HOME (security)` |
 | `disabled`・`scan` は真偽値のみ（v0.5.0〜） | エラー | `<repos.yml>: repos[0].disabled must be true or false (got "false")` |
 | `description`・`icon` の YAML の null は未指定（v0.5.0〜） | — | — |
 | `tags` は文字列の配列 | エラー | `<repos.yml>: repos[0].tags must be an array of strings` |
@@ -210,7 +210,7 @@ repos:
     path: ~/projects/my-project
 ```
 
-## 例4: グループ見出しと統括
+## 例4: フォルダの入れ子（親の下に字下げして出す）
 
 ```yaml
 version: 1
@@ -220,14 +220,10 @@ defaults:
 repos:
   - name: studio
     path: ~/studio
-    launch: false              # 見出しだけ。Enter で起動しない
     label: Studio
-  - name: studio-hq
-    path: ~/studio/hq
-    lead: true                 # 兄弟の中で一番上・👑 で出る
-    label: HQ
-  - name: studio-web
+  - name: studio-web          # ~/studio の中なので studio の下に字下げして出る
     path: ~/studio/web
+    label: Web
 ```
 
 ## 環境変数との優先順位
@@ -265,7 +261,8 @@ repos:
         "language": { "type": ["string", "null"] },
         "terminal": { "enum": ["terminal", null] },
         "update_check": { "type": ["boolean", "null"] },
-        "groups_dir": { "type": ["string", "null"], "pattern": "^[^;&|<>$`\"'\\\\\\u0000-\\u001f]+$" }
+        "action_row": { "type": ["boolean", "null"] },
+        "hide_sessions_under": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } }
       }
     },
     "repos": {
@@ -284,20 +281,17 @@ repos:
           "disabled": { "type": "boolean" },
           "scan": { "type": "boolean" },
           "icon": { "type": ["string", "null"] },
-          "launch": { "type": "boolean" },
           "label": { "type": ["string", "null"] },
-          "lead": { "type": "boolean" },
+          "pin": { "type": "boolean" },
           "custom": { "type": "object", "additionalProperties": true }
-        },
-        "if": { "properties": { "launch": { "const": false } }, "required": ["launch"] },
-        "then": { "required": ["path"] }
+        }
       }
     }
   }
 }
 ```
 
-抜粋で表せない検証（`name` の一意・`path`/`cwd`/`defaults.groups_dir` が `$HOME` の下・展開した後の `path`/`cwd` と継いだ `command` のメタ文字・`custom` の大きさ）は上の「バリデーションルール」が正。未知のキーは Schema でも拒まない（ccs は警告して無視する）。
+抜粋で表せない検証（`name` の一意・`path`/`cwd` が `$HOME` の下・展開した後の `path`/`cwd` と継いだ `command` のメタ文字・`custom` の大きさ）は上の「バリデーションルール」が正。未知のキーは Schema でも拒まない（ccs は警告して無視する）。
 
 ## 契約（ほかの道具との約束）
 
@@ -316,9 +310,11 @@ repos:
 | `defaults.command` | 起動コマンドの既定 |
 | `defaults.ui` | `simple`（v0.6.0 から見た目は 1 つ。`classic` は読めるが `simple` で開く） |
 
-次に頼ってよい物: `repos[].launch`・`repos[].lead`・`repos[].label`・`repos[].disabled`・`repos[].custom`（意味は上の表）。
+次に頼ってよい物: `repos[].label`・`repos[].pin`・`repos[].disabled`・`repos[].custom`（意味は上の表）。
 
-v0.5.0 で足した物（足すだけの変更）: `defaults.terminal`・`defaults.update_check`・`defaults.groups_dir`。v0.6.0 で足した物: `defaults.language`。前のバージョンの ccs は `defaults` の中の未知のキーを黙って無視するので、書いても壊れない。
+v0.5.0 で足した物（足すだけの変更）: `defaults.terminal`・`defaults.update_check`。v0.6.0 で足した物: `defaults.language`。v0.7.1 で足した物: `defaults.action_row`・`defaults.hide_sessions_under`・`repos[].pin`。前のバージョンの ccs は `defaults` の中の未知のキーを黙って無視するので、書いても壊れない。項目の中の未知のキー（前の版にとっての `pin`）は、1 行の警告（`[ccs] unknown key "pin" in repos[0] (ignored)`）を出して無視する: 一覧は開き、その項目は普通の行として名前の順に並ぶ。
+
+v0.7.1 で外した物: `defaults.groups_dir`・`repos[].launch`・`repos[].lead`（グループの仕組みを丸ごと外した）。`version` は 1 のまま: 残っていても値の形を見ずに使わず、`[ccs] … groups were removed in v0.7.1` の 1 行だけ出して一覧を開く。`launch: false` だった項目はほかと同じ起動できる行になる。`machine-interface.md` の `schema_version` は壊す変更として 2.0.0 に上がった。
 
 ほかの道具が `repos.yml` を直に読まずに済むよう、ccs は同じ検証を通した結果を `ccs list --json` で出す（`machine-interface.md` の 2.2）。
 
@@ -374,4 +370,4 @@ repos:
 - `post_launch`: 起動後に実行するフック
 - `priority`: 並びの重み（上に出したいリポジトリ）
 
-グループ化（fzf のヘッダーでの切り替え）の案は、`launch: false` の見出しと `path` での入れ子・`lead` で形を変えて入った。足す時は上の「`version: 1` の間の変え方」に従う。
+グループ化（fzf のヘッダーでの切り替え）の案は、v0.5.0 で `launch: false` の見出しと `lead` の形で入ったが、v0.7.1 で丸ごと外した。`path` での入れ子だけが残っている。足す時は上の「`version: 1` の間の変え方」に従う。

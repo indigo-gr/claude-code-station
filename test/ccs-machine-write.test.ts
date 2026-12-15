@@ -516,6 +516,25 @@ describe("ccs config", () => {
     }
   });
 
+  test("get: the group mechanism's key is not a setting any more, written or not", async () => {
+    const box = await makeBox();
+    try {
+      // Written in repos.yml: read as if it were not there, so it is neither
+      // a setting nor something `config set` offers.
+      await config(box, TWO.replace("version: 1", "version: 1\ndefaults:\n  groups_dir: ~/groups"), "p/web", "p/api");
+      const a = expect(box, ["config", "get"], "config get", 0, "ok");
+      const settings = a.settings as Record<string, unknown>;
+      const allowed = a.allowed as Record<string, unknown[]>;
+      for (const key of ["defaults.groups_dir", "groups_dir"]) {
+        assert.ok(!(key in settings), `${key} is not a setting: ${Object.keys(settings).join(", ")}`);
+        assert.ok(!(key in allowed), `${key} is not offered: ${Object.keys(allowed).join(", ")}`);
+      }
+      assert.equal(settings["defaults.ui"], "simple", "the rest of the file is still read");
+    } finally {
+      await box.cleanup();
+    }
+  });
+
   test("get with a repos.yml that fails ccs's checks: exit 4, config_invalid with the detail", async () => {
     const box = await makeBox();
     try {
@@ -791,6 +810,72 @@ describe("ccs sessions --json", () => {
       await box.cleanup();
     }
   });
+
+  test("conversations whose folder is gone, outside $HOME or hidden are counted, not answered", async () => {
+    const box = await makeBox();
+    try {
+      await config(
+        box,
+        "version: 1\ndefaults:\n  hide_sessions_under:\n    - ~/p/web/clones\nrepos:\n  - name: web\n    path: ~/p/web\n",
+        "p/web", "p/web/clones/one", "p/web/here", "p/web/went-away",
+      );
+      await conversation(box, uuid(1), join(box.home, "p", "web", "here"), 10, "zz-first-words here");
+      await conversation(box, uuid(2), join(box.home, "p", "web", "went-away"), 20, "zz-first-words gone");
+      await conversation(box, uuid(3), join(box.root, "outside"), 30, "zz-first-words outside");
+      await conversation(box, uuid(4), join(box.home, "p", "web", "clones", "one"), 40, "zz-first-words hidden");
+      // The folder of conversation 2 goes away after the scan has seen it.
+      let a = answer(run(box, ["sessions", "--json"]), "sessions");
+      assert.deepEqual((a.projects as Project[])[0].sessions.map((s) => s.uuid), [uuid(1), uuid(2)], "both are there first");
+      await rm(join(box.home, "p", "web", "went-away"), { recursive: true, force: true });
+
+      const res = run(box, ["sessions", "--json"]);
+      a = answer(res, "sessions");
+      assert.equal(res.code, 0, res.stderr);
+      assert.deepEqual((a.projects as Project[]).map((p) => p.name), ["web"]);
+      assert.deepEqual((a.projects as Project[])[0].sessions.map((s) => s.uuid), [uuid(1)], "only the one that opens");
+      // Two of the four are hidden here; the one outside $HOME has no entry of
+      // its own, so it is counted as unmapped instead.
+      assert.equal(a.hidden, 2, JSON.stringify({ hidden: a.hidden, unmapped: a.unmapped }));
+      assert.equal(a.unmapped, 1);
+      // The conversation files are left alone.
+      const dir = join(box.home, ".claude", "projects", "-made-up-project");
+      assert.deepEqual((await readdir(dir)).sort(), [1, 2, 3, 4].map((n) => `${uuid(n)}.jsonl`).sort());
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("every conversation the list offers can still be opened (the plan resolves)", async () => {
+    const box = await makeBox();
+    try {
+      await config(
+        box,
+        "version: 1\ndefaults:\n  hide_sessions_under:\n    - ~/p/web/clones\nrepos:\n  - name: web\n    path: ~/p/web\n",
+        "p/web", "p/web/clones/one", "p/web/here", "p/web/went-away",
+      );
+      for (const [n, cwd] of [
+        [1, join(box.home, "p", "web", "here")],
+        [2, join(box.home, "p", "web", "went-away")],
+        [3, join(box.root, "outside")],
+        [4, join(box.home, "p", "web", "clones", "one")],
+      ] as const) {
+        await conversation(box, uuid(n), cwd, n * 10, `zz-first-words ${n}`);
+      }
+      run(box, ["sessions", "--json"]); // one scan, so the cache holds all four
+      await rm(join(box.home, "p", "web", "went-away"), { recursive: true, force: true });
+      const offered = (answer(run(box, ["sessions", "--json"]), "sessions").projects as Project[])
+        .flatMap((p) => p.sessions.map((s) => s.uuid));
+      assert.ok(offered.length > 0, "nothing was offered");
+      for (const id of offered) {
+        // Without a terminal `open` stops at no_tty — after the plan resolved.
+        // A row that could not be opened would answer path_not_found,
+        // path_outside_home or session_not_found instead.
+        expect(box, ["open", "--session", id], "open", 4, "no_tty");
+      }
+    } finally {
+      await box.cleanup();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -798,8 +883,7 @@ describe("ccs sessions --json", () => {
 // ---------------------------------------------------------------------------
 
 const OPEN_SAMPLE =
-  "version: 1\nrepos:\n  - name: web\n    path: ~/p/web\n  - name: off\n    path: ~/p/off\n    disabled: true\n" +
-  "  - name: group\n    path: ~/g\n    launch: false\n";
+  "version: 1\nrepos:\n  - name: web\n    path: ~/p/web\n  - name: off\n    path: ~/p/off\n    disabled: true\n";
 
 // Runs a command on a pseudo-terminal and gives back its output and exit code.
 const ON_A_PTY = `
@@ -864,7 +948,6 @@ describe("ccs open", () => {
         [["--session", uuid(1)], 5, "session_not_found"],
         [["--session", "not-a-uuid"], 6, "invalid_uuid"],
         [["--repo", "off"], 6, "repo_disabled"],
-        [["--repo", "group"], 6, "not_launchable"],
       ] as const) {
         expect(box, ["open", ...args], "open", code, word);
       }

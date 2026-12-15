@@ -132,7 +132,6 @@ export async function resolveTarget(
     if (!config) return fail(cliOutcome("config_missing", {}, t("note_config_missing")));
     const repo = config.repos.find((r) => r.name === target.repo);
     if (!repo) return fail(cliOutcome("repo_not_found"));
-    if (!repo.launch) return fail(cliOutcome("not_launchable"));
     if (repo.disabled) return fail(cliOutcome("repo_disabled"));
     plan = { kind: "new", key: repo.name, cwd: repo.cwd || repo.path, command: repo.command };
   } else {

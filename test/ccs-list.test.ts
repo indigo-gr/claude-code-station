@@ -1,5 +1,5 @@
 /**
- * Tests for bin/ccs-list.ts (and the group/label paths of bin/ccs-preview.ts,
+ * Tests for bin/ccs-list.ts (and the label paths of bin/ccs-preview.ts,
  * which read the same sandbox DB)
  *
  * We populate the state DB directly (bypassing YAML->DB sync) and invoke
@@ -11,6 +11,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
+import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -18,6 +19,7 @@ import { fileURLToPath } from "node:url";
 
 import Database from "better-sqlite3";
 import { openDb, upsertRepo, setMeta } from "../bin/ccs-db.ts";
+import { sessionGate, sessionShown } from "../bin/ccs-utils.ts";
 
 const LIST_TS = fileURLToPath(new URL("../bin/ccs-list.ts", import.meta.url));
 const SCAN_TS = fileURLToPath(new URL("../bin/ccs-scan.ts", import.meta.url));
@@ -51,7 +53,23 @@ async function makeListSandbox(): Promise<ListSandbox> {
   };
 }
 
-function seed(db: Database.Database): void {
+/**
+ * A folder inside the sandbox's home, made on the spot. Session rows have to
+ * name a folder that is there and inside $HOME: the list leaves out the
+ * conversations it could not open (ccs-utils sessionShown).
+ */
+/** How the list draws a folder of the sandbox's home: `~/…`. */
+function tildePathIn(...parts: string[]): string {
+  return join("~", ...parts);
+}
+
+function realDir(home: string, ...parts: string[]): string {
+  const dir = join(home, ...parts);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function seed(db: Database.Database, home: string): void {
   // Two repos (one disabled), one session.
   upsertRepo(db, {
     name: "alpha",
@@ -86,7 +104,7 @@ function seed(db: Database.Database): void {
     "11111111-2222-3333-4444-555555555555",
     "alpha",
     "pd",
-    "/home/u/alpha",
+    realDir(home, "alpha"),
     new Date().toISOString(),
     new Date().toISOString(),
     new Date().toISOString(),
@@ -94,7 +112,7 @@ function seed(db: Database.Database): void {
   );
 }
 
-/** A plain enabled repo row; spread and override launch/label/icon/... */
+/** A plain enabled repo row; spread and override label/icon/... */
 function repoRow(name: string, path: string) {
   return {
     name,
@@ -111,15 +129,13 @@ function repoRow(name: string, path: string) {
   };
 }
 
-// The physical parent/child layout the group header exists for: a parent
-// folder that must not be launched, with launchable children inside it.
+// A parent folder with more projects inside it (the nesting the list draws).
 // (Fictional data — test fixtures ship with the public repo.)
 function seedStudio(db: Database.Database): void {
   upsertRepo(db, {
     ...repoRow("Studio", "/home/u/studio"),
     icon: "🎬",
     description: "制作チーム",
-    launch: 0,
   });
   upsertRepo(db, {
     ...repoRow("Studio-app", "/home/u/studio/app"),
@@ -202,7 +218,7 @@ describe("ccs-list", () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seed(h.db);
+      seed(h.db, sb.home);
       h.close();
 
       const { stdout, code } = runList(sb, []);
@@ -269,7 +285,7 @@ describe("ccs-list", () => {
       ).run(
         "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
         "pd",
-        "/home/u/unregistered",
+        realDir(sb.home, "unregistered"),
         new Date().toISOString(),
         new Date().toISOString(),
         new Date().toISOString(),
@@ -303,7 +319,7 @@ describe("ccs-list", () => {
       ).run(
         "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
         "pd",
-        "/home/u/unregistered",
+        realDir(sb.home, "unregistered"),
         new Date().toISOString(),
         new Date().toISOString(),
         new Date().toISOString(),
@@ -336,6 +352,9 @@ describe("ccs-list", () => {
          VALUES (?, NULL, 'pd', ?, ?, ?, ?)`,
       );
       const now = new Date().toISOString();
+      // The folders have to be there: the list leaves out a conversation it
+      // could not open (ccs-utils sessionShown).
+      await mkdir(join(projDir, "sub"), { recursive: true });
       ins.run("11111111-1111-4111-8111-111111111111", projReal, now, now, now);
       ins.run("22222222-2222-4222-8222-222222222222", join(projReal, "sub"), now, now, now);
       // Sibling with the filter cwd as a STRING prefix — must be excluded.
@@ -362,7 +381,7 @@ describe("ccs-list", () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seed(h.db);
+      seed(h.db, sb.home);
       h.close();
 
       const { stdout } = runList(sb, ["--repos-only"]);
@@ -374,6 +393,32 @@ describe("ccs-list", () => {
         assert.ok(kind.startsWith("new:"), `expected new:*, got ${kind}`);
       }
       assert.ok(lines.length >= 2);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("the whole list holds three kinds of row only: separator, new and resume", async () => {
+    const sb = await makeListSandbox();
+    try {
+      const h = openDb(sb.dbPath);
+      seed(h.db, sb.home);
+      h.close();
+
+      // Since v0.7.1 there is no group row: every project opens.
+      for (const args of [[], ["--repos-only"], ["--sessions-only"]]) {
+        const { stdout } = runList(sb, args);
+        const kinds = stdout
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => (l.split("\t")[3] ?? "").replace(/:.*$/, ""));
+        assert.ok(kinds.length > 0, `${args.join(" ")}: no rows`);
+        assert.deepEqual(
+          [...new Set(kinds)].filter((k) => !["separator", "new", "resume"].includes(k)),
+          [],
+          `${args.join(" ") || "(no flags)"}: ${[...new Set(kinds)].join(", ")}`,
+        );
+      }
     } finally {
       await sb.cleanup();
     }
@@ -475,7 +520,7 @@ describe("ccs-list", () => {
     }
   });
 
-  test("launch: false renders a group:<name> header under グループ; children show their label and nest under it", async () => {
+  test("entries inside another entry's folder nest under it with their label; the parent is an ordinary row", async () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
@@ -486,9 +531,10 @@ describe("ccs-list", () => {
       upsertRepo(h.db, { ...repoRow("Zz", "/home/u/zz"), label: " \t " });
       h.db.prepare(
         `INSERT INTO sessions (uuid, repo_name, project_dir, cwd, started_at, last_activity_at, jsonl_mtime, topic)
-         VALUES (?, 'Studio-web', 'pd', '/home/u/studio/web', ?, ?, ?, 'landing page')`,
+         VALUES (?, 'Studio-web', 'pd', ?, ?, ?, ?, 'landing page')`,
       ).run(
         "ebebebeb-0000-4000-8000-000000000000",
+        realDir(sb.home, "studio", "web"),
         new Date().toISOString(),
         new Date().toISOString(),
         new Date().toISOString(),
@@ -501,14 +547,14 @@ describe("ccs-list", () => {
       for (const r of rows) assert.equal(r.length, 6, `6 columns: ${r.join("|")}`);
 
       assert.deepEqual(rows[0].slice(3), ["separator:-", "", ""]);
-      assert.equal(flat(rows[0][0]), "──────── グループ ────────");
-      const header = rows[1];
-      assert.equal(header[3], "group:Studio");
-      assert.equal(flat(header[0]), "🎬 Studio 制作チーム");
-      assert.equal(header[1], "制作チーム");
-      assert.equal(header[2], "", "a header carries no badges");
-      assert.equal(header[4], "/home/u/studio", "CWD carries the path (for ^I / preview)");
-      assert.equal(header[5], "", "a header has no command");
+      assert.equal(flat(rows[0][0]), "──────── プロジェクト ────────");
+      const parent = rows[1];
+      assert.equal(parent[3], "new:Studio");
+      assert.equal(flat(parent[0]), "🎬 Studio 制作チーム");
+      assert.equal(parent[1], "制作チーム");
+      assert.equal(parent[2], "", "no badges in the row");
+      assert.equal(parent[4], "/home/u/studio", "CWD carries the path (for ^I / preview)");
+      assert.equal(parent[5], "claude");
 
       assert.deepEqual(
         rows.slice(2, 5).map((r) => [indentOf(r[0]), flat(r[0]), r[3], r[5]]),
@@ -519,23 +565,22 @@ describe("ccs-list", () => {
           [3, "🌐 Web team サイト web/ （Studio）", "new:Studio-web", "claude"],
         ],
       );
-      assert.equal(flat(rows[5][0]), "──────── プロジェクト ────────");
 
       const zed = rows.find((r) => r[3] === "new:Zed")!;
       assert.ok(!zed[0].includes("\x1b[2J"), "raw ESC from the label must not reach fzf");
       assert.equal(flat(zed[0]), "📁 Evil [2JLabel");
       assert.equal(flat(rows.find((r) => r[3] === "new:Zz")![0]), "📁 Zz");
 
-      // A session row names the group and the repo's label; the key keeps the uuid.
+      // A session row names the parent and the repo's label; the key keeps the uuid.
       const session = rows.find((r) => r[3] === "resume:ebebebeb-0000-4000-8000-000000000000")!;
       assert.equal(flat(session[0]), "💬 たった今 Studio・Web team landing page");
-      assert.deepEqual(session.slice(4), ["/home/u/studio/web", "claude"]);
+      assert.deepEqual(session.slice(4), [join(sb.home, "studio", "web"), "claude"]);
     } finally {
       await sb.cleanup();
     }
   });
 
-  test("a v2 cache (no launch/label columns) still lists every repo as a launchable row", async () => {
+  test("a v2 cache (no label column) still lists every repo as a launchable row", async () => {
     // ccs-list opens readonly+skipMigrate; `ccs --no-scan` right after an
     // upgrade meets a cache that migration v3 has not touched yet.
     const sb = await makeListSandbox();
@@ -543,7 +588,6 @@ describe("ccs-list", () => {
       const h = openDb(sb.dbPath);
       seedStudio(h.db);
       h.db.exec(`
-        ALTER TABLE repos DROP COLUMN launch;
         ALTER TABLE repos DROP COLUMN label;
         DELETE FROM schema_version WHERE version >= 3;
       `);
@@ -552,7 +596,7 @@ describe("ccs-list", () => {
       const { stdout, stderr, code } = runList(sb, ["--repos-only"]);
       assert.equal(code, 0, `list must not crash on a v2 cache: ${stderr}`);
       const rows = stdout.split("\n").filter(Boolean).map((l) => l.split("\t"));
-      // No launch column: the parent is an ordinary project, not a group.
+      // No label column: every row falls back to its name.
       assert.deepEqual(
         rows.map((r) => [indentOf(r[0]), flat(r[0]), r[3]]),
         [
@@ -572,7 +616,7 @@ describe("ccs-list", () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seed(h.db);
+      seed(h.db, sb.home);
       h.close();
 
       const { stdout } = runList(sb, ["--sessions-only"]);
@@ -639,7 +683,7 @@ describe("ccs-list", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Preview pane for group headers / labelled repos (bin/ccs-preview.ts)
+// Preview pane for labelled repos (bin/ccs-preview.ts)
 // ---------------------------------------------------------------------------
 
 function runPreview(sb: ListSandbox, kindKey: string, cwd: string): string {
@@ -655,7 +699,7 @@ function runPreview(sb: ListSandbox, kindKey: string, cwd: string): string {
   return (res.stdout ?? "").replace(/\x1b\[[0-9;]*m/g, "");
 }
 
-describe("ccs-preview — group header & label", () => {
+describe("ccs-preview — label", () => {
   test("new:<name> is titled with the label; without a label, with the name", async () => {
     const sb = await makeListSandbox();
     try {
@@ -718,16 +762,17 @@ function runListPiped(
 
 // 1 enabled repo + 1 session from seed(), plus `count` more sessions
 // (~150 bytes per row, so 1000 sessions is ~150 KB of output).
-function seedManySessions(db: Database.Database, count: number): void {
-  seed(db);
+function seedManySessions(db: Database.Database, count: number, home: string): void {
+  seed(db, home);
   const insert = db.prepare(
     `INSERT INTO sessions (uuid, repo_name, project_dir, cwd, started_at, last_activity_at, jsonl_mtime, topic)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const now = new Date().toISOString();
+  const cwd = realDir(home, "alpha");
   for (let i = 0; i < count; i++) {
     const uuid = `${String(i).padStart(8, "0")}-0000-4000-8000-000000000000`;
-    insert.run(uuid, "alpha", "pd", "/home/u/alpha", now, now, now, `topic ${i} `.padEnd(60, "x"));
+    insert.run(uuid, "alpha", "pd", cwd, now, now, now, `topic ${i} `.padEnd(60, "x"));
   }
 }
 
@@ -737,7 +782,7 @@ describe("ccs-list — pipe delivery", () => {
     try {
       const h = openDb(sb.dbPath);
       const SESSIONS = 1000;
-      seedManySessions(h.db, SESSIONS);
+      seedManySessions(h.db, SESSIONS, sb.home);
       h.close();
 
       const { stdout, stderr, code } = runListPiped(sb, []);
@@ -814,7 +859,7 @@ describe("ccs-list — pipe delivery", () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seedManySessions(h.db, 1000);
+      seedManySessions(h.db, 1000, sb.home);
       h.close();
 
       // pipefail as in bin/ccs: a non-zero ccs-list exit here would make
@@ -832,8 +877,8 @@ describe("ccs-list — pipe delivery", () => {
 // The simple look (the only one since v0.6.0) — list rows and preview cards
 // ---------------------------------------------------------------------------
 
-/** Studio group + a standalone repo + three sessions (one unmapped). */
-function seedSimple(db: Database.Database): void {
+/** The Studio folder + a standalone repo + three sessions (one unmapped). */
+function seedSimple(db: Database.Database, home: string): void {
   seedStudio(db);
   upsertRepo(db, { ...repoRow("alpha", "/home/u/alpha"), description: "Alpha repo" });
   const ins = db.prepare(
@@ -841,9 +886,9 @@ function seedSimple(db: Database.Database): void {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
-  ins.run("aaaaaaaa-0000-0000-0000-000000000001", "Studio-web", "pd", "/home/u/studio/web", ago(5), ago(5), ago(5), "トップの文字を直す");
-  ins.run("aaaaaaaa-0000-0000-0000-000000000002", "alpha", "pd", "/home/u/alpha", ago(200), ago(200), ago(200), "Alpha の作業");
-  ins.run("aaaaaaaa-0000-0000-0000-000000000003", null, "pd", "/home/u/elsewhere", ago(300), ago(300), ago(300), null);
+  ins.run("aaaaaaaa-0000-0000-0000-000000000001", "Studio-web", "pd", realDir(home, "studio", "web"), ago(5), ago(5), ago(5), "トップの文字を直す");
+  ins.run("aaaaaaaa-0000-0000-0000-000000000002", "alpha", "pd", realDir(home, "alpha"), ago(200), ago(200), ago(200), "Alpha の作業");
+  ins.run("aaaaaaaa-0000-0000-0000-000000000003", null, "pd", realDir(home, "elsewhere"), ago(300), ago(300), ago(300), null);
 }
 
 function cols(stdout: string): string[][] {
@@ -851,11 +896,11 @@ function cols(stdout: string): string[][] {
 }
 
 describe("ccs-list — simple rows", () => {
-  test("groups first, then projects, then conversations — each under a heading row", async () => {
+  test("projects, then conversations — each under a heading row", async () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seedSimple(h.db);
+      seedSimple(h.db, sb.home);
       h.close();
       const res = runList(sb, []);
       assert.equal(res.code, 0, res.stderr);
@@ -864,12 +909,11 @@ describe("ccs-list — simple rows", () => {
       assert.ok(rows.every((r) => r.length === 6));
       assert.deepEqual(rows.map((r) => r[3]), [
         "separator:-",
-        "group:Studio",
+        "new:alpha",
+        "new:Studio",
         "new:Studio-app",
         "new:Studio-hq",
         "new:Studio-web",
-        "separator:-",
-        "new:alpha",
         "separator:-",
         "resume:aaaaaaaa-0000-0000-0000-000000000001",
         "resume:aaaaaaaa-0000-0000-0000-000000000002",
@@ -877,56 +921,55 @@ describe("ccs-list — simple rows", () => {
       ]);
       assert.ok(rows.every((r) => r[2] === ""), "simple rows carry no badge column");
       const labels = rows.map((r) => plain(r[0]).replace(/\s+/g, " ").trim());
-      assert.deepEqual(labels.slice(0, 7), [
-        "──────── グループ ────────",
+      assert.deepEqual(labels.slice(0, 6), [
+        "──────── プロジェクト ────────",
+        "📁 alpha Alpha repo",
         "🎬 Studio 制作チーム",
         "📱 App team アプリ app/ （Studio）",
         "🎬 Studio 統括 hq/",
         "🌐 Web team サイト web/ （Studio）",
-        "──────── プロジェクト ────────",
-        "📁 alpha Alpha repo",
       ]);
-      assert.equal(labels[7], "──────── 前の会話のつづき ────────");
-      assert.equal(labels[8], "💬 5 分前 Studio・Web team トップの文字を直す");
-      assert.equal(labels[9], "💬 3 時間前 alpha Alpha の作業");
-      assert.equal(labels[10], "💬 5 時間前 /home/u/elsewhere （話題なし）");
+      assert.equal(labels[6], "──────── 前の会話のつづき ────────");
+      assert.equal(labels[7], "💬 5 分前 Studio・Web team トップの文字を直す");
+      assert.equal(labels[8], "💬 3 時間前 alpha Alpha の作業");
+      assert.equal(labels[9], `💬 5 時間前 ${tildePathIn("elsewhere")} （話題なし）`);
       // No tree glyphs; children are indented instead.
       assert.ok(!rows.some((r) => /[├└│]/.test(plain(r[0]))));
-      assert.match(plain(rows[2][0]), /^ {3}📱 App team/);
+      assert.match(plain(rows[3][0]), /^ {3}📱 App team/);
     } finally {
       await sb.cleanup();
     }
   });
 
-  test("launch columns: cwd and command (groups have none)", async () => {
+  test("launch columns: cwd and command", async () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seedSimple(h.db);
+      seedSimple(h.db, sb.home);
       h.close();
       const rows = cols(runList(sb, []).stdout);
       const byKey = new Map(rows.map((r) => [r[3], r]));
-      assert.deepEqual(byKey.get("group:Studio")!.slice(4), ["/home/u/studio", ""]);
+      assert.deepEqual(byKey.get("new:Studio")!.slice(4), ["/home/u/studio", "claude"]);
       assert.deepEqual(byKey.get("new:Studio-web")!.slice(4), ["/home/u/studio/web", "claude"]);
       assert.deepEqual(
         byKey.get("resume:aaaaaaaa-0000-0000-0000-000000000003")!.slice(4),
-        ["/home/u/elsewhere", "claude"],
+        [join(sb.home, "elsewhere"), "claude"],
       );
     } finally {
       await sb.cleanup();
     }
   });
 
-  test("the group's name is on every row inside it, so typing it filters to the group", async () => {
+  test("the parent's name is on every row inside its folder, so typing it filters to them", async () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seedSimple(h.db);
+      seedSimple(h.db, sb.home);
       h.close();
       const rows = cols(runList(sb, []).stdout);
       const hits = rows.filter((r) => plain(r[0]).includes("Studio")).map((r) => r[3]);
       assert.deepEqual(hits, [
-        "group:Studio",
+        "new:Studio",
         "new:Studio-app",
         "new:Studio-hq",
         "new:Studio-web",
@@ -937,11 +980,11 @@ describe("ccs-list — simple rows", () => {
     }
   });
 
-  test("empty sections get no heading (--repos-only, --sessions-only, no groups)", async () => {
+  test("empty sections get no heading (--repos-only, --sessions-only)", async () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seedSimple(h.db);
+      seedSimple(h.db, sb.home);
       h.close();
       const reposOnly = cols(runList(sb, ["--repos-only"]).stdout);
       assert.ok(!reposOnly.some((r) => plain(r[0]).includes("前の会話")));
@@ -968,7 +1011,7 @@ describe("ccs-list — simple rows", () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seedSimple(h.db);
+      seedSimple(h.db, sb.home);
       // What a v0.5 scan left behind.
       setMeta(h.db, "defaults_ui", "classic");
       setMeta(h.db, "defaults_update_check", "off");
@@ -992,7 +1035,7 @@ describe("ccs-list — simple rows", () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      seedSimple(h.db);
+      seedSimple(h.db, sb.home);
       h.close();
       const none = runList(sb, []);
       assert.equal(none.code, 0, none.stderr);
@@ -1002,10 +1045,68 @@ describe("ccs-list — simple rows", () => {
         assert.deepEqual(cols(res.stdout).map((r) => [r[3], flat(r[0])]), cols(none.stdout).map((r) => [r[3], flat(r[0])]), arg);
       }
       const rows = cols(none.stdout);
-      // Groups first under their heading; no tree glyphs, no badges.
-      assert.deepEqual(rows.slice(0, 2).map((r) => r[3]), ["separator:-", "group:Studio"]);
+      // The projects under their heading; no tree glyphs, no badges.
+      assert.deepEqual(rows.slice(0, 2).map((r) => r[3]), ["separator:-", "new:alpha"]);
       assert.ok(!rows.some((r) => /[├└│‹›]/.test(plain(r[0]))), "no tree glyphs");
       assert.ok(rows.every((r) => r[2] === ""), "no badges");
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("a pinned entry sits above the heading, whatever its name would sort as", async () => {
+    const sb = await makeListSandbox();
+    try {
+      const h = openDb(sb.dbPath);
+      seedSimple(h.db, sb.home);
+      // Its name sorts last, and it still opens the list.
+      upsertRepo(h.db, {
+        ...repoRow("zz-global", "/home/u"),
+        label: "Claude code global",
+        command: "claude global",
+        pin: 1,
+      });
+      h.close();
+      const res = runList(sb, []);
+      assert.equal(res.code, 0, res.stderr);
+      const rows = cols(res.stdout);
+      assert.deepEqual(rows.slice(0, 3).map((r) => r[3]), ["new:zz-global", "separator:-", "new:alpha"]);
+      assert.equal(plain(rows[0][0]).replace(/\s+/g, " ").trim(), "📁 Claude code global");
+      // No heading of its own, and the projects' heading is still the first one.
+      assert.equal(plain(rows[1][0]).replace(/\s+/g, " ").trim(), "──────── プロジェクト ────────");
+      assert.equal(rows[0][5], "claude global", "the row carries its own command");
+      assert.equal(rows[0][4], "/home/u");
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("two pinned entries keep the file's order and stay out of the nesting", async () => {
+    const sb = await makeListSandbox();
+    try {
+      const h = openDb(sb.dbPath);
+      seedSimple(h.db, sb.home);
+      // The first pinned row is a parent of Studio's folder, the second one
+      // sits inside it: neither may be drawn as a parent or a child.
+      upsertRepo(h.db, { ...repoRow("top-pin", "/home/u"), pin: 1 });
+      upsertRepo(h.db, { ...repoRow("inner-pin", "/home/u/studio/inner"), pin: 2 });
+      h.close();
+      const res = runList(sb, []);
+      assert.equal(res.code, 0, res.stderr);
+      const rows = cols(res.stdout);
+      assert.deepEqual(rows.slice(0, 3).map((r) => r[3]), ["new:top-pin", "new:inner-pin", "separator:-"]);
+      for (const row of rows.slice(0, 2)) {
+        const head = plain(row[0]);
+        assert.ok(!/^\s/.test(head), `a pinned row is not indented: ${JSON.stringify(head)}`);
+        assert.ok(!head.includes("（"), `a pinned row names no parent: ${JSON.stringify(head)}`);
+      }
+      // The projects below are unchanged: Studio's children are still its own.
+      const below = rows.slice(3).map((r) => r[3]);
+      assert.ok(!below.includes("new:top-pin") && !below.includes("new:inner-pin"), below.join(", "));
+      assert.ok(
+        !rows.some((r) => plain(r[0]).includes("inner") && plain(r[0]).includes("（Studio）")),
+        "the pinned row inside Studio's folder is not drawn as its child",
+      );
     } finally {
       await sb.cleanup();
     }
@@ -1061,30 +1162,6 @@ describe("ccs-preview (cards, the only preview)", () => {
     }
   });
 
-  test("group: is a heading that points to the projects inside (its own children only)", async () => {
-    const sb = await makeListSandbox();
-    try {
-      const h = openDb(sb.dbPath);
-      seedStudio(h.db);
-      // Deeper repos belong to their own parent, not to the header.
-      upsertRepo(h.db, repoRow("Studio-web-docs", "/home/u/studio/web/docs"));
-      h.close();
-      const out = runPreview(sb, "group:Studio", "/home/u/studio");
-      assert.match(out, /📂 グループ「Studio」/);
-      assert.match(out, /\n {2}制作チーム\n/);
-      assert.match(out, /ここは見出しです。開くときは、下のプロジェクトをえらんでください/);
-      assert.match(out, /中のプロジェクト（3）/);
-      const entries = out
-        .split("\n")
-        .filter((l) => /^ {5}\S/.test(l))
-        .map((l) => l.trim().replace(/\s+/g, " "));
-      assert.deepEqual(entries, ["📱 App team アプリ app/", "🎬 Studio 統括 hq/", "🌐 Web team サイト web/"]);
-      assert.doesNotMatch(out, /launch: false|not launchable|Entries|Studio-web-docs/);
-    } finally {
-      await sb.cleanup();
-    }
-  });
-
   test("resume: card first, then the conversation without tool placeholders", async () => {
     const sb = await makeListSandbox();
     try {
@@ -1104,9 +1181,9 @@ describe("ccs-preview (cards, the only preview)", () => {
       h.db
         .prepare(
           `INSERT INTO sessions (uuid, repo_name, project_dir, cwd, started_at, last_activity_at, jsonl_mtime, topic)
-           VALUES (?, 'alpha', 'p1', '/home/u/alpha', ?, ?, ?, 'ログイン画面を直したい')`,
+           VALUES (?, 'alpha', 'p1', ?, ?, ?, ?, 'ログイン画面を直したい')`,
         )
-        .run(uuid, now, now, now);
+        .run(uuid, realDir(sb.home, "alpha"), now, now, now);
       h.close();
       const out = runPreview(sb, `resume:${uuid}`, "/home/u/alpha");
       assert.match(out, /↩️ {2}前の会話のつづきから再開します/);
@@ -1140,15 +1217,15 @@ describe("ccs-preview (cards, the only preview)", () => {
 });
 
 describe("ccs-list — display hardening", () => {
-  test("a group label with $& / $' is drawn literally, and an escape in the icon is neutralized", async () => {
+  test("a label with $& / $' is drawn literally, and an escape in the icon is neutralized", async () => {
     const sb = await makeListSandbox();
     try {
       const h = openDb(sb.dbPath);
-      upsertRepo(h.db, { ...repoRow("G", "/home/u/g"), label: "R$&D $' $$", icon: "\x1b[31m🎬", launch: 0 });
+      upsertRepo(h.db, { ...repoRow("G", "/home/u/g"), label: "R$&D $' $$", icon: "\x1b[31m🎬" });
       upsertRepo(h.db, repoRow("G-a", "/home/u/g/a"));
       h.close();
       const rows = cols(runList(sb, []).stdout);
-      const header = rows.find((r) => r[3] === "group:G")!;
+      const header = rows.find((r) => r[3] === "new:G")!;
       // ESC is removed, which neutralizes the sequence; the printable rest
       // ("[31m") stays as harmless text — the same policy as truncate().
       assert.ok(plain(header[0]).startsWith("[31m🎬 R$&D $' $$"), plain(header[0]));
@@ -1159,57 +1236,155 @@ describe("ccs-list — display hardening", () => {
   });
 });
 
-describe("lead: true (v0.3.1)", () => {
-  /** Studio group whose lead (hq) sorts after app by name. */
-  function seedLead(db: Database.Database): void {
-    seedStudio(db);
-    upsertRepo(db, { ...repoRow("Studio-hq", "/home/u/studio/hq"), icon: "🎬", description: "統括 hq/", label: "Studio", lead: 1 });
-    upsertRepo(db, { ...repoRow("Studio-zz", "/home/u/studio/zz"), icon: "🛰", description: "衛星", label: "Zz" });
+
+// ---------------------------------------------------------------------------
+// Which conversations the list offers (v0.7.1): the folder has to be there,
+// inside $HOME, and outside defaults.hide_sessions_under. The conversation
+// files and the cached rows are never touched, so a folder that comes back
+// brings its conversations back with it.
+// ---------------------------------------------------------------------------
+
+describe("sessionShown() — the folders a conversation may sit in", () => {
+  test("the table: present, gone, outside $HOME, hidden, links, name prefixes, NFC/NFD, a file", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ccs-gate-"));
+    try {
+      const home = join(root, "home");
+      const w = join(home, "w");
+      const w2 = join(home, "w-2");
+      const hidden = join(home, "hidden");
+      const inHidden = join(hidden, "deep");
+      const nfc = join(home, "パソコン"); // パソコン, composed
+      const nfd = join(home, "パソコン"); // the same name, decomposed
+      for (const d of [w, w2, inHidden, nfc]) await mkdir(d, { recursive: true });
+      const outside = join(root, "outside");
+      await mkdir(outside, { recursive: true });
+      // A link inside $HOME pointing into the hidden folder, and one pointing
+      // out of $HOME: both follow what they point at.
+      const { symlink } = await import("node:fs/promises");
+      const linkToHidden = join(home, "link-hidden");
+      const linkOutside = join(home, "link-outside");
+      await symlink(inHidden, linkToHidden);
+      await symlink(outside, linkOutside);
+      const aFile = join(home, "a-file");
+      await writeFile(aFile, "not a folder\n");
+
+      const gate = sessionGate(home, [hidden]);
+      const table: [string, string | null, boolean][] = [
+        ["the folder is there", w, true],
+        ["a folder inside it", join(w, "sub"), false], // not created: gone
+        ["a name that only starts the same", w2, true],
+        ["a trailing slash is the same folder", w + "/", true],
+        ["the folder is gone", join(home, "went-away"), false],
+        ["outside $HOME", outside, false],
+        ["the hidden folder itself", hidden, false],
+        ["inside the hidden folder", inHidden, false],
+        ["a link into the hidden folder", linkToHidden, false],
+        ["cwd is a file, not a folder", aFile, false],
+        ["no cwd at all", null, false],
+        ["", "", false],
+      ];
+      for (const [what, cwd, want] of table) {
+        assert.equal(sessionShown(cwd, gate), want, `${what}: ${JSON.stringify(cwd)}`);
+      }
+      // The same name written composed and decomposed: the answer follows the
+      // filesystem, which on macOS reaches the same folder either way.
+      const { existsSync } = await import("node:fs");
+      assert.equal(sessionShown(nfc, gate), true, "NFC, as the folder was made");
+      assert.equal(
+        sessionShown(nfd, gate),
+        existsSync(nfd),
+        "NFD: offered exactly when this filesystem resolves it to the folder",
+      );
+      // Nothing is hidden when the setting is empty.
+      const open = sessionGate(home, []);
+      assert.equal(sessionShown(inHidden, open), true, "with no hidden folders it shows");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("ccs-list — conversations in folders that are gone or hidden", () => {
+  /** Four conversations: present, gone, outside $HOME, under a hidden folder. */
+  async function seedFour(sb: ListSandbox, hidden: string[]): Promise<{ projects: string }> {
+    const projects = join(sb.home, "projects");
+    const gone = join(projects, "gone");
+    const hiddenDir = join(sb.home, "clones");
+    for (const d of [join(projects, "here"), join(hiddenDir, "work"), gone]) {
+      await mkdir(d, { recursive: true });
+    }
+    const outside = join(sb.root, "outside");
+    await mkdir(outside, { recursive: true });
+    await rm(gone, { recursive: true, force: true }); // made, then taken away
+    const h = openDb(sb.dbPath);
+    upsertRepo(h.db, { ...repoRow("projects", projects), description: "Projects" });
+    if (hidden.length > 0) setMeta(h.db, "defaults_hide_sessions_under", JSON.stringify(hidden));
+    const ins = h.db.prepare(
+      `INSERT INTO sessions (uuid, repo_name, project_dir, cwd, started_at, last_activity_at, jsonl_mtime, topic)
+       VALUES (?, 'projects', 'pd', ?, ?, ?, ?, ?)`,
+    );
+    const now = new Date().toISOString();
+    ins.run("11111111-1111-4111-8111-111111111111", join(projects, "here"), now, now, now, "here");
+    ins.run("22222222-2222-4222-8222-222222222222", gone, now, now, now, "gone");
+    ins.run("33333333-3333-4333-8333-333333333333", outside, now, now, now, "outside");
+    ins.run("44444444-4444-4444-8444-444444444444", join(hiddenDir, "work"), now, now, now, "hidden");
+    h.close();
+    return { projects };
   }
 
-  test("simple: the lead is first inside its group and drawn with 👑; a 1-column icon is padded to 2", async () => {
+  test("only the one whose folder is there and not hidden is offered", async () => {
     const sb = await makeListSandbox();
     try {
-      const h = openDb(sb.dbPath);
-      seedLead(h.db);
-      h.close();
-      const rows = cols(runList(sb, ["--repos-only"]).stdout);
-      assert.deepEqual(rows.map((r) => r[3]), [
-        "separator:-",
-        "group:Studio",
-        "new:Studio-hq",
-        "new:Studio-app",
-        "new:Studio-web",
-        "new:Studio-zz",
-      ]);
-      assert.match(plain(rows[2][0]), /^ {3}👑 Studio\s+統括 hq\//);
-      // 🛰 is one column for fzf: it gets a space so the name does not touch it,
-      // and the description starts in the same column as the other rows.
-      const zz = plain(rows[5][0]);
-      assert.match(zz, /^ {3}🛰 {2}Zz/);
-      const descCol = (l: string, d: string) => {
-        let w = 0;
-        for (const ch of l.slice(0, l.indexOf(d))) w += /\p{Emoji_Presentation}|[　-鿿]/u.test(ch) ? 2 : ch === "️" ? 0 : 1;
-        return w;
-      };
-      assert.equal(descCol(zz, "衛星"), descCol(plain(rows[3][0]), "アプリ"));
+      await seedFour(sb, [join(sb.home, "clones")]);
+      const { stdout, code } = runList(sb, ["--sessions-only"]);
+      assert.equal(code, 0, stdout);
+      const kinds = stdout.split("\n").filter(Boolean).map((l) => l.split("\t")[3]);
+      assert.deepEqual(
+        kinds.filter((k) => k.startsWith("resume:")),
+        ["resume:11111111-1111-4111-8111-111111111111"],
+        stdout,
+      );
+      // The cached rows are left alone: hiding is a reading decision.
+      const db = new Database(sb.dbPath, { readonly: true });
+      try {
+        const { c } = db.prepare(`SELECT COUNT(*) AS c FROM sessions`).get() as { c: number };
+        assert.equal(c, 4, "no conversation row was removed");
+      } finally {
+        db.close();
+      }
     } finally {
       await sb.cleanup();
     }
   });
 
-  test("cards: the group card lists the lead first as 👑 （統括）; the lead's own card says so", async () => {
+  test("a folder that comes back brings its conversation back", async () => {
     const sb = await makeListSandbox();
     try {
-      const h = openDb(sb.dbPath);
-      seedLead(h.db);
-      h.close();
-      const group = runPreview(sb, "group:Studio", "/home/u/studio");
-      const entries = group.split("\n").filter((l) => /^ {5}\S/.test(l)).map((l) => l.trim());
-      assert.match(entries[0], /^👑 Studio .*（統括）$/);
-      assert.match(entries[1], /App team/);
-      const card = runPreview(sb, "new:Studio-hq", "/home/u/studio/hq");
-      assert.match(card, /👑 このグループの統括です/);
+      const { projects } = await seedFour(sb, []);
+      const gone = join(projects, "gone");
+      const before = runList(sb, ["--sessions-only"]).stdout;
+      assert.ok(!before.includes("resume:22222222"), before);
+      await mkdir(gone, { recursive: true });
+      const after = runList(sb, ["--sessions-only"]).stdout;
+      assert.ok(after.includes("resume:22222222-2222-4222-8222-222222222222"), after);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("with nothing hidden, the conversation under that folder is offered again", async () => {
+    const sb = await makeListSandbox();
+    try {
+      await seedFour(sb, []);
+      const kinds = runList(sb, ["--sessions-only"]).stdout
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => l.split("\t")[3]);
+      assert.deepEqual(
+        kinds.filter((k) => k.startsWith("resume:")).sort(),
+        ["resume:11111111-1111-4111-8111-111111111111", "resume:44444444-4444-4444-8444-444444444444"],
+        "only the gone folder and the one outside $HOME stay out",
+      );
     } finally {
       await sb.cleanup();
     }

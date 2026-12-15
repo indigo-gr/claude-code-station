@@ -73,7 +73,7 @@ ccs repo remove "Example Project" # drop the template entry
 ccs                               # the picker opens
 ```
 
-1. `ccs init --auto-discover` creates `~/.config/ccs/repos.yml`, scans `$HOME` (depth 5, `--depth N` to change) for git repositories not yet registered, and opens fzf: **TAB** marks a repo, **Enter** adds the marked ones, **Esc** cancels.
+1. `ccs init --auto-discover` creates `~/.config/ccs/repos.yml`, scans `$HOME` (depth 5, `--depth N` to change) for git repositories not yet registered, and opens fzf: **TAB** marks a repo, **Enter** adds the marked ones, **Esc** cancels. A folder with shell metacharacters, control characters or text-direction marks anywhere in its path is not offered; a selected line with control characters or text-direction marks in its name or path is skipped with one `[ccs-init]` line on stderr, and the other lines are added.
 2. The new file starts with a template entry, `Example Project`, whose folder does not exist (ccs warns `path not found` about it). Remove it once your own entries are in.
 3. `ccs` opens the list. Enter on a project starts Claude Code there; Enter on a past session resumes it. See [Usage](#usage) for keys and flags.
 
@@ -248,28 +248,21 @@ repos:
 
 Precedence: `repos[].command` > `defaults.command` > `$CCS_CMD` > `"claude"`.
 
-### Group headers and labels
+### Labels, pinned rows and nesting
 
-For a parent folder that should only hold its children — never be launched itself — mark it `launch: false`. Its children nest under it by `path` (no extra key), and `label` gives any entry a display name of its own.
+An entry whose `path` sits inside another entry's `path` is listed under it, indented. Nothing to set: the nesting follows from `path`. `label` gives any entry a display name of its own, and `pin` puts an entry at the very top of the list.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `launch` | bool | `true` | `false` = display-only **group header**: listed with its children under it, but Enter does not launch it (`command`/`cwd` are ignored). `path` is still required — it decides which repos nest under the header. Must be a real boolean (`"false"` in quotes is an error). |
-| `lead` | bool | `false` | `true` = the group's lead (a director / coordinator): listed **first among its siblings** instead of in name order, and drawn with 👑. Must be a real boolean. |
 | `label` | string | `""` (show `name`) | Name shown in the repo row and the preview title instead of `name`. `name` stays the unique key (it is still what past-session rows show), so two entries may share a label. Display-only: control characters are stripped. |
+| `pin` | bool | `false` | `true` = listed above the Projects heading, before every other row, in the order `repos.yml` writes them. A pinned row gets no heading of its own, and is neither a parent nor a child in the nesting — the entries inside its `path` nest as they would without it. Its past conversations are listed as usual. Must be a real boolean (`"true"` in quotes is an error). |
 
 ```yaml
 repos:
   - name: Studio
     path: ~/studio
-    launch: false               # header only — Enter does not launch ~/studio
     icon: "🎬"
     description: Production team
-  - name: Studio-hq
-    path: ~/studio/hq
-    label: Studio               # shown instead of "Studio-hq"
-    icon: "🎬"
-    description: Coordination hq/
   - name: Studio-web
     path: ~/studio/web
     label: Web team
@@ -282,44 +275,36 @@ repos:
     description: Mobile app/
 ```
 
+With `pin: true` on an entry named `Claude Code global` (its `command` being `claude global`, say), the list reads:
+
 ```
-──────── Groups ────────
-🎬 Studio          Production team         ← header: Enter does nothing
+✨ Claude Code global   Start Claude Code outside a project
+──────── Projects ────────
+🎬 Studio          Production team
    📱 App team     Mobile app/  (Studio)
-   🎬 Studio       Coordination hq/
    🌐 Web team     Website web/  (Studio)
 ```
 
-### Groups from other tools (`groups_dir`)
+Without it, the first row is the Projects heading and the cursor starts on the row below it.
 
-Projects that live in unrelated folders can be listed together under one header, following group definition files another tool keeps. Off unless you set it.
-
-```yaml
-defaults:
-  groups_dir: ~/tools/groups   # a folder of *.json files; must be under $HOME
-```
-
-Each `*.json` directly in that folder (in name order, at most 200, each up to 256 KB) is read for five keys only, and nothing is ever written there:
-
-```json
-{ "version": 1, "id": "team-x", "label": "Team X", "kind": "logical",
-  "members": [{ "path": "~/x/beta" }, { "path": "~/w/alpha" }] }
-```
-
-- Only `version: 1` and `kind: "logical"` are used. A `physical` group is skipped: its projects already nest by `path` (`launch: false` headers).
-- `members[].path` (`~` expanded) is matched to the `path` of your `repos.yml` entries; the header lists the matches in the file's order, with their own names and icons. Members not in `repos.yml` are not shown. A project may appear both in its own place and under the header.
-- These headers come after the `launch: false` headers. Enter on a header does nothing.
-- Broken or unknown files are skipped, never stopping the list; `ccs doctor` counts them (`groups_dir`: `group_files_skipped`), and `ccs list --json` gives the groups in `groups[]`. The scan reads the folder, so changes show after the next scan (`ccs --refresh` or `Ctrl-R`).
+Groups — `launch: false` headers, `lead: true` and `defaults.groups_dir` — were removed in v0.7.1. An entry that still carries one of those keys opens like any other, with one line saying they are ignored.
 
 ### The list
 
 ccs opens full-screen with rounded frames and plain words in your language (Japanese or English, see [Language](#language)), made for people who are new to the terminal too. Since v0.6.0 this is the only look: the older `classic` look, `--ui=` and `CCS_UI` are gone. `defaults.ui: simple` in `repos.yml` is still read (it changes nothing); `defaults.ui: classic` prints one warning and opens this look.
 
-- **Order** — groups first (`launch: false` headers with everything inside them), then the other projects, then past sessions, each under a heading row. Nested entries are indented, and every row inside a group ends with the group's name (dim), so **typing a group's name narrows the list to that group**, its projects and their conversations. The list keeps this order while you type.
-- **Leads first** — an entry with `lead: true` (the group's director / coordinator) is the first row inside its group, marked 👑.
+- **Order** — the pinned rows (`pin: true`, in `repos.yml` order, no heading), then the projects, then past sessions, each under a heading row. The cursor starts on the first row: a pinned one when there is one. An entry inside another entry's folder is indented under it and ends with that entry's name (dim), so **typing a project's name narrows the list to it**, the projects in its folder and their conversations. The list keeps this order while you type.
+- **Which conversations are offered** — a past conversation is listed only when picking it opens it: its folder has to be there, inside `$HOME`, and outside every folder `defaults.hide_sessions_under` names:
+  ```yaml
+  defaults:
+    hide_sessions_under:        # folders under $HOME, ~ expanded
+      - ~/clones                # e.g. throwaway copies of your repos
+  ```
+  Nothing is deleted — the conversation's own file and its cache row stay, so a folder that comes back is listed again at the next launch. `ccs sessions --json` leaves the same ones out and counts them in `hidden`.
 - **Rows** — name and description only. Branch / uncommitted / handoff / integration details are in the preview "card", and times read like speech (just now · 3 h ago · yesterday · 3 days ago · Oct 25).
-- **Guidance** — the guide line shows only Enter / ↑↓ / Esc (`^Y` `^I` `^R` `^D` still work). Enter on a heading, a group header or an empty result says why nothing opened; Esc says how to come back; with nothing to open, ccs prints how to add projects instead of an empty picker. A broken `repos.yml` is flagged in the frame and explained after the picker closes.
-- **Narrow terminals** — under ~100 columns the preview moves below the list (80x24 keeps 8 list rows).
+- **Guidance** — the guide line shows only Enter / ↑↓ / Esc (`^Y` `^I` `^R` `^D` still work). Enter on a heading row or an empty result says why nothing opened; Esc says how to come back; with nothing to open, ccs prints how to add projects instead of an empty picker. A broken `repos.yml` is flagged in the frame and explained after the picker closes.
+- **Action row** — the line under the title reads `⚙ Settings(F2)  🌐 English / 日本語(F3)  ? Help(F1)`. Click a word or press its key: **F1** shows the help and **F2** the settings page in the Details pane (the same key again goes back), **F3** or a click on English / 日本語 switches the language and reopens the list in it, keeping what you typed (see [Language](#language)). On a narrower terminal the row drops the key names, then the words (`⚙   🌐 English / 日本語   ?`), and below about 37 columns shows the symbols only (`⚙   🌐   ?`, where 🌐 switches to the other language), so all three stay clickable. While the settings page is shown, the guide line turns into `Updates: ON  Top row: ON`: click one to switch `defaults.update_check` or `defaults.action_row` in `repos.yml` (it takes effect from the next start). To hide the row, set `defaults.action_row: false` (`ccs config set defaults.action_row false`); F1, F2 and F3 still work.
+- **Narrow terminals** — under ~100 columns the preview moves below the list (80x24 keeps 7 list rows with the action row, 8 without it).
 
 The list part of the screen (the frame around it carries the four labels Start Claude Code / Search / Pick / Details, and the right-hand card explains the focused row):
 
@@ -345,6 +330,8 @@ ccs picks the language from the first of these that gives one:
 3. **`defaults.language` in `repos.yml`** (`auto`, `ja` or `en`). `auto` or an empty value means "not set". Another value prints one warning and is skipped — it never stops the list. Set it with `ccs config set defaults.language ja`.
 4. **The OS locale**: the first non-empty one of `LC_ALL`, `LC_MESSAGES` and `LANG`. A value starting with `ja` (such as `ja_JP.UTF-8`) gives Japanese; anything else (`C`, `POSIX`, `en_US.UTF-8`, …) gives English.
 5. **English**, when none of the above says anything.
+
+**From the list**: F3, or a click on English / 日本語 on the action row, writes `defaults.language` to `repos.yml` (creating the file when there is none) and reopens the list in that language, with the same arguments and what you typed. When `--lang=` or `CCS_LANG` decides the language, the list does not change it and says so on the guide line.
 
 On macOS the locale is often `en_US.UTF-8` even when the system is set to Japanese, and a terminal started from the GUI may have no locale at all, so ccs opens in English there. To always get Japanese, put `language: ja` under `defaults:` in `repos.yml` (or run `ccs config set defaults.language ja`):
 
@@ -386,7 +373,7 @@ defaults:
 | `.` | Only sessions whose cwd is under current dir |
 | `--new` | Only NEW repo entries |
 | `--resume` | Only past sessions |
-| `--refresh` | Force DB rebuild before showing list |
+| `--refresh` | Force DB rebuild before showing list (without it, the list opens on the cache and refreshes behind it) |
 | `--no-scan` | Skip implicit pre-scan (use stale DB) |
 | `--lang=ja\|en` | Language for this launch; wins over `CCS_LANG` and `defaults.language` (see [Language](#language)) |
 | `--help` / `-h` | Help |
@@ -398,17 +385,20 @@ defaults:
 
 | Key | Action |
 |---|---|
-| Enter | Launch (NEW) or resume (RESUME); does nothing on a group header |
-| Ctrl-Y | Copy `cd … && cmd [--resume …]` to clipboard; fzf stays open with a "📋 Copied" header (nothing to copy on a group header) |
-| Ctrl-I | Copy session UUID or repo path (group headers too); fzf stays open |
+| Enter | Launch (NEW) or resume (RESUME); does nothing on a heading row |
+| Ctrl-Y | Copy `cd … && cmd [--resume …]` to clipboard; fzf stays open with a "📋 Copied" header |
+| Ctrl-I | Copy session UUID or repo path; fzf stays open |
 | Ctrl-R | Refresh DB and reload list |
 | Ctrl-D | Delete session (RESUME rows only). To remove a repo, edit `~/.config/ccs/repos.yml` directly |
+| F1 / F2 | Help / Settings in the Details pane (the same key again goes back) |
+| F3 | Switch the language (English / 日本語) and reopen the list |
+| Click | A word on the action row: Settings, English / 日本語, Help; on the settings page, Updates / Top row switch that setting |
 | Esc / Ctrl-C | Cancel |
 
 **Visual cues:**
-- Groups, the other projects and past sessions each come under their own heading row (Groups / Projects / Past sessions). Enter on a heading does nothing.
-- Past conversations show their project's name (the `label` when set); a conversation whose folder is not in `repos.yml` shows the folder instead — either a one-off run or a repo not registered yet.
-- A repo whose `path` sits inside another registered repo's `path` is listed right under that repo, indented, with the parent's name dimmed at the end. Nothing to configure — the nesting follows from `path`. The dim name keeps the relation visible when a search hides the parent row, and searching for the parent's name lists its children too. A parent marked `launch: false` is a [group header](#group-headers-and-labels).
+- The projects and past sessions each come under their own heading row (Projects / Past sessions). Enter on a heading does nothing.
+- Past conversations show their project's name (the `label` when set); a conversation whose folder is not in `repos.yml` shows the folder instead — either a one-off run or a repo not registered yet. A conversation whose folder is gone, is outside `$HOME`, or sits under `defaults.hide_sessions_under` is not listed at all (nothing is deleted; see [the list](#the-list)).
+- A repo whose `path` sits inside another registered repo's `path` is listed right under that repo, indented, with the parent's name dimmed at the end. Nothing to configure — the nesting follows from `path`. The dim name keeps the relation visible when a search hides the parent row, and searching for the parent's name lists its children too.
 
 ### Workflows
 
@@ -442,12 +432,12 @@ Commands for GUI launchers, scripts and other tools. They never open fzf, read s
 | Command | What it does |
 |---|---|
 | `ccs doctor [--json]` | Does ccs work here? Checks Node, ccs's own modules, better-sqlite3, fzf, `claude`, `repos.yml`, the cache and the terminal app for `open --new-window`. Exit 0 works, 1 does not, 2 bad arguments, 3 could not tell. |
-| `ccs list --json [--with-paths]` | The entries of `repos.yml` after ccs's checks, in file order: name, label, description, icon, kind (`repo` / `group`), launch, lead, disabled, parent, tags, and whether the folder exists. Paths only with `--with-paths`. |
+| `ccs list --json [--with-paths]` | The entries of `repos.yml` after ccs's checks, in file order: name, label, description, icon, pin, disabled, parent, tags, and whether the folder exists. Paths only with `--with-paths`. |
 | `ccs sessions --json [--project NAME] [--limit N] [--with-titles] [--no-scan]` | Past conversations per project, newest first, at most `N` (default 5, up to 50) each: the session UUID and when it was last active, plus `more` (how many were left out). Titles (the first request, one line, at most 80 characters) only with `--with-titles`; never the summary, the folder or the conversation. |
 | `ccs repo add PATH [--name NAME] [--description TEXT] [--with-paths] [--json]` | Adds a folder under `$HOME` to `repos.yml` (at the end, in the block form, the path written as `~/…`). The name defaults to the folder's name (`-2`, `-3`… when taken). Creates a minimal `repos.yml` when there is none. |
 | `ccs repo remove NAME [--json]` | Takes the entry out of `repos.yml`. The folder, its conversations and the cache are not touched. The last entry cannot be removed. |
 | `ccs config get [--with-paths] [--json]` | The settings `config set` can change, with their current values and the values allowed. |
-| `ccs config set [--repo NAME] KEY VALUE [--json]` | Changes one setting: `defaults.ui` (only `simple` since v0.6.0), `defaults.language` (`auto` / `ja` / `en`), `defaults.terminal` (`terminal`, or `""` to unset), `defaults.update_check` (`true` / `false`), or with `--repo` an entry's `label` / `description` (`""` removes it). Launch commands, paths and the other keys are not settable here — edit the file for those. |
+| `ccs config set [--repo NAME] KEY VALUE [--json]` | Changes one setting: `defaults.ui` (only `simple` since v0.6.0), `defaults.language` (`auto` / `ja` / `en`), `defaults.terminal` (`terminal`, or `""` to unset), `defaults.update_check` (`true` / `false`), `defaults.action_row` (`true` / `false`), or with `--repo` an entry's `label` / `description` (`""` removes it). Launch commands, paths and the other keys are not settable here — edit the file for those. |
 | `ccs open (--repo NAME \| --session UUID) [--here \| --new-window] [--terminal APP] [--json] [-- ARGS…]` | Starts Claude Code without the list, through the same checks as a picked row (the folder under `$HOME`, the command's characters, the session ID's form). `--here` (the default) runs it in this terminal; `--new-window` (macOS) opens a new window of `defaults.terminal` and returns at once. Unlike the list, `open` never falls back to the current folder: it refuses. |
 
 - **These words are commands only as the first argument**: `doctor`, `list`, `sessions`, `repo`, `config`, `open`. Until 0.4.x they went to the launched command (`ccs doctor` opened the list and started `claude doctor`). To pass one on, put a flag first: `ccs --new doctor`.
@@ -483,7 +473,8 @@ ccs open --repo studio-web --new-window
 
 ccs keeps a SQLite cache at `~/.cache/ccs/state.db` (or `$XDG_CACHE_HOME/ccs/state.db`) with repo metadata, git state, session summaries, and handoff/pending file lists.
 
-- Auto-refresh on every `ccs` run (cheap — 10s TTL per repo)
+- Auto-refresh on every `ccs` run (10s TTL per repo). Once a cache exists, the list opens on it at once and the refresh runs behind it; the list is reloaded in place when it is done (what you typed stays). On fzf 0.71.0 or newer the refresh asks for that reload through a Unix socket of ccs's own (in a folder only you can enter, removed when ccs ends), so the list answers keys while the refresh runs and the cursor stays on the row it was on; on an older fzf the list does not answer until the reload is done and the cursor keeps its place by row number, so it can end up on another row. A refresh that fails leaves the cached list and says so in the frame and after the list closes. The first run and `ccs --refresh` refresh before the list opens.
+- The refresh reads only what was added to a conversation since the last one (a file that shrank or was replaced is read from the top again), and runs git once per repository for entries that share one (folders inside the same repository)
 - Manual force: `ccs --refresh` or press `Ctrl-R` in fzf
 - Reset: `rm ~/.cache/ccs/state.db` — next `ccs` run rebuilds it (your `repos.yml` is not touched)
 
@@ -541,6 +532,7 @@ ccs (bash)
  ├─ ccs-config.ts         → loads/validates ~/.config/ccs/repos.yml
  ├─ ccs-init.ts           → `ccs init` scaffold / $HOME repo auto-discovery
  ├─ ccs-db.ts             → better-sqlite3 wrapper (WAL, FK, migrations)
+ ├─ ccs-actions.sh        → the action row: F1 / F2 / F3, clicks, the settings page
  ├─ ccs-delete.sh         → Ctrl-D session delete handler
  │   └─ ccs-delete-session.ts  (cache row removal, bound params)
  └─ shared helpers (imported by scan / list / preview):

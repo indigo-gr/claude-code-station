@@ -21,7 +21,7 @@ import {
   deleteReposNotIn,
   setMeta,
   getMeta,
-  reposV3Columns,
+  reposAddedColumns,
   CURRENT_SCHEMA_VERSION,
   type DbHandle,
 } from "../bin/ccs-db.ts";
@@ -233,12 +233,13 @@ describe("setMeta / getMeta", () => {
     try {
       const h = openDb(sb.dbPath);
       openHandles.push(h);
-      // Simulate a v1-era cache: drop the v2/v3 artifacts, rewind the version.
+      // Simulate a v1-era cache: drop the v2..v6 artifacts, rewind the version.
+      // (launch and lead are not there to drop: v6 took them away again.)
       h.db.exec(`
         DROP TABLE meta;
-        ALTER TABLE repos DROP COLUMN launch;
         ALTER TABLE repos DROP COLUMN label;
-        ALTER TABLE repos DROP COLUMN lead;
+        ALTER TABLE repos DROP COLUMN pin;
+        ALTER TABLE sessions DROP COLUMN scan_state;
         DELETE FROM schema_version WHERE version >= 2;
       `);
       assert.equal(getCurrentSchemaVersion(h.db), 1);
@@ -253,25 +254,54 @@ describe("setMeta / getMeta", () => {
 });
 
 // ---------------------------------------------------------------------------
-// repos.launch / repos.label (migration v3 — group headers & labels)
+// repos.label (migration v3 — display names; its `launch` went in v6)
 // ---------------------------------------------------------------------------
 
-/** Rewind a freshly migrated DB to schema v2 (drop the v3 and v4 columns). */
+/**
+ * Rewind a freshly migrated DB to an older schema. v6 took `launch` and
+ * `lead` away again, so the older shapes are rebuilt with the columns of
+ * their day (same DDL as the migrations that added them).
+ */
 function rewindToV2(db: Database.Database): void {
   db.exec(`
-    ALTER TABLE repos DROP COLUMN launch;
     ALTER TABLE repos DROP COLUMN label;
-    ALTER TABLE repos DROP COLUMN lead;
+    ALTER TABLE repos DROP COLUMN pin;
+    ALTER TABLE sessions DROP COLUMN scan_state;
     DELETE FROM schema_version WHERE version >= 3;
   `);
 }
 
-/** Rewind a freshly migrated DB to schema v3 (drop the v4 column). */
-function rewindToV3(db: Database.Database): void {
+function rewindToV4(db: Database.Database): void {
   db.exec(`
-    ALTER TABLE repos DROP COLUMN lead;
-    DELETE FROM schema_version WHERE version >= 4;
+    ALTER TABLE repos ADD COLUMN launch INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE repos ADD COLUMN lead INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE repos DROP COLUMN pin;
+    ALTER TABLE sessions DROP COLUMN scan_state;
+    DELETE FROM schema_version WHERE version >= 5;
   `);
+}
+
+/** A v5 DB: the group mechanism's columns are back, v6 is not applied. */
+function rewindToV5(db: Database.Database): void {
+  db.exec(`
+    ALTER TABLE repos ADD COLUMN launch INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE repos ADD COLUMN lead INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE repos DROP COLUMN pin;
+    DELETE FROM schema_version WHERE version >= 6;
+  `);
+}
+
+/** A v6 DB: before repos.yml `pin` had a column. */
+function rewindToV6(db: Database.Database): void {
+  db.exec(`
+    ALTER TABLE repos DROP COLUMN pin;
+    DELETE FROM schema_version WHERE version >= 7;
+  `);
+}
+
+function sessionColumns(db: Database.Database): string[] {
+  return (db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string }>)
+    .map((c) => c.name);
 }
 
 function repoColumns(db: Database.Database): string[] {
@@ -279,19 +309,19 @@ function repoColumns(db: Database.Database): string[] {
     .map((c) => c.name);
 }
 
-describe("migration v3 (repos.launch / repos.label)", () => {
-  test("a fresh DB has the columns; omitted values default to launchable / no label", async () => {
+describe("migration v3 (repos.label)", () => {
+  test("a fresh DB has the column; an omitted label defaults to none", async () => {
     const sb = await makeDbSandbox();
     try {
       const h = openDb(sb.dbPath);
       openHandles.push(h);
-      assert.equal(CURRENT_SCHEMA_VERSION, 4);
-      assert.equal(getCurrentSchemaVersion(h.db), 4);
+      assert.equal(CURRENT_SCHEMA_VERSION, 7);
+      assert.equal(getCurrentSchemaVersion(h.db), 7);
       const cols = repoColumns(h.db);
-      assert.ok(cols.includes("launch") && cols.includes("label"), cols.join(","));
-      upsertRepo(h.db, baseRepoInsert()); // no launch/label given
+      assert.ok(cols.includes("label"), cols.join(","));
+      assert.ok(!cols.includes("launch") && !cols.includes("lead"), cols.join(","));
+      upsertRepo(h.db, baseRepoInsert()); // no label given
       const [row] = getAllRepos(h.db);
-      assert.equal(row.launch, 1);
       assert.equal(row.label, "");
     } finally {
       await sb.cleanup();
@@ -318,25 +348,22 @@ describe("migration v3 (repos.launch / repos.label)", () => {
       const [row] = getAllRepos(h.db);
       assert.equal(row.name, "old");
       assert.equal(row.description, "d");
-      assert.equal(row.launch, 1);
       assert.equal(row.label, "");
     } finally {
       await sb.cleanup();
     }
   });
 
-  test("upsertRepo round-trips launch/label and updates them on conflict", async () => {
+  test("upsertRepo round-trips the label and updates it on conflict", async () => {
     const sb = await makeDbSandbox();
     try {
       const h = openDb(sb.dbPath);
       openHandles.push(h);
-      upsertRepo(h.db, baseRepoInsert({ launch: 0, label: "Alpha Group" }));
+      upsertRepo(h.db, baseRepoInsert({ label: "Alpha" }));
       let [row] = getAllRepos(h.db);
-      assert.equal(row.launch, 0);
-      assert.equal(row.label, "Alpha Group");
-      upsertRepo(h.db, baseRepoInsert({ launch: 1, label: "" }));
+      assert.equal(row.label, "Alpha");
+      upsertRepo(h.db, baseRepoInsert({ label: "" }));
       [row] = getAllRepos(h.db);
-      assert.equal(row.launch, 1);
       assert.equal(row.label, "");
     } finally {
       await sb.cleanup();
@@ -351,7 +378,7 @@ describe("migration v3 (repos.launch / repos.label)", () => {
     try {
       const h = openDb(sb.dbPath);
       openHandles.push(h);
-      upsertRepo(h.db, baseRepoInsert({ name: "hdr", launch: 0, label: "Header" }));
+      upsertRepo(h.db, baseRepoInsert({ name: "hdr", label: "Header" }));
       const v2Upsert = h.db.prepare(
         `INSERT INTO repos (name, path, description, command, cwd, tags_json, icon,
                             disabled, scan_enabled, custom_json, config_hash,
@@ -371,33 +398,33 @@ describe("migration v3 (repos.launch / repos.label)", () => {
         .all() as Array<{ name: string }>;
       assert.deepEqual(legacy.map((r) => r.name), ["hdr", "legacy"]);
       const all = getAllRepos(h.db);
-      assert.equal(all.find((r) => r.name === "legacy")!.launch, 1);
+      assert.equal(all.find((r) => r.name === "legacy")!.label, "");
       const hdr = all.find((r) => r.name === "hdr")!;
-      assert.deepEqual([hdr.launch, hdr.label], [0, "Header"], "v3 values survive");
+      assert.equal(hdr.label, "Header", "v3 values survive");
     } finally {
       await sb.cleanup();
     }
   });
 
-  test("reposV3Columns selects the real columns on v3 and synthesizes defaults on v2", async () => {
+  test("reposAddedColumns selects the real columns on v7 and synthesizes the defaults on v2", async () => {
     const sb = await makeDbSandbox();
     try {
       const h = openDb(sb.dbPath);
       openHandles.push(h);
-      upsertRepo(h.db, baseRepoInsert({ launch: 0, label: "L" }));
-      assert.equal(reposV3Columns(h.db, "r"), "r.launch, r.label, r.lead");
-      assert.equal(reposV3Columns(h.db), "launch, label, lead");
+      upsertRepo(h.db, baseRepoInsert({ label: "L" }));
+      assert.equal(reposAddedColumns(h.db, "r"), "r.label, r.pin");
+      assert.equal(reposAddedColumns(h.db), "label, pin");
       let row = h.db
-        .prepare(`SELECT r.name, ${reposV3Columns(h.db, "r")} FROM repos r`)
-        .get() as { launch: number; label: string };
-      assert.deepEqual([row.launch, row.label], [0, "L"]);
+        .prepare(`SELECT r.name, ${reposAddedColumns(h.db, "r")} FROM repos r`)
+        .get() as { label: string; pin: number };
+      assert.deepEqual([row.label, row.pin], ["L", 0]);
 
       rewindToV2(h.db);
-      assert.equal(reposV3Columns(h.db, "r"), "1 AS launch, '' AS label, 0 AS lead");
+      assert.equal(reposAddedColumns(h.db, "r"), "'' AS label, 0 AS pin");
       row = h.db
-        .prepare(`SELECT r.name, ${reposV3Columns(h.db, "r")} FROM repos r`)
-        .get() as { launch: number; label: string };
-      assert.deepEqual([row.launch, row.label], [1, ""]);
+        .prepare(`SELECT r.name, ${reposAddedColumns(h.db, "r")} FROM repos r`)
+        .get() as { label: string; pin: number };
+      assert.deepEqual([row.label, row.pin], ["", 0]);
     } finally {
       await sb.cleanup();
     }
@@ -600,50 +627,164 @@ describe("foreign key cascades", () => {
 });
 
 // ---------------------------------------------------------------------------
-// repos.lead (migration v4 — a group's lead entry)
+// sessions.scan_state (migration v5 — where the last scan stopped reading)
 // ---------------------------------------------------------------------------
 
-describe("migration v4 (repos.lead)", () => {
-  test("a fresh DB has the column; an omitted lead defaults to 0", async () => {
+describe("migration v5 (sessions.scan_state)", () => {
+  test("a fresh DB has the column, NULL when a row is written without it", async () => {
     const sb = await makeDbSandbox();
     try {
       const h = openDb(sb.dbPath);
       openHandles.push(h);
-      assert.ok(repoColumns(h.db).includes("lead"));
-      upsertRepo(h.db, baseRepoInsert());
-      assert.equal(getAllRepos(h.db)[0].lead, 0);
+      assert.equal(getCurrentSchemaVersion(h.db), CURRENT_SCHEMA_VERSION);
+      assert.ok(sessionColumns(h.db).includes("scan_state"), sessionColumns(h.db).join(","));
+      h.db
+        .prepare(
+          `INSERT INTO sessions (uuid, project_dir, cwd, started_at, last_activity_at, jsonl_mtime)
+           VALUES ('u1', 'p', '/w', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+        )
+        .run();
+      const row = h.db.prepare(`SELECT scan_state FROM sessions WHERE uuid = 'u1'`).get() as { scan_state: string | null };
+      assert.equal(row.scan_state, null);
     } finally {
       await sb.cleanup();
     }
   });
 
-  test("upgrading a v3 DB keeps rows (launch/label intact) and gives lead its default", async () => {
+  test("upgrading a v4 DB keeps the session rows and leaves scan_state NULL (read from the top next time)", async () => {
     const sb = await makeDbSandbox();
     try {
       const h = openDb(sb.dbPath);
       openHandles.push(h);
-      upsertRepo(h.db, baseRepoInsert({ launch: 0, label: "Group" }));
-      rewindToV3(h.db);
-      assert.equal(getCurrentSchemaVersion(h.db), 3);
-      assert.equal(reposV3Columns(h.db), "launch, label, 0 AS lead");
-      migrate(h.db);
+      rewindToV4(h.db);
       assert.equal(getCurrentSchemaVersion(h.db), 4);
-      const [row] = getAllRepos(h.db);
-      assert.deepEqual([row.launch, row.label, row.lead], [0, "Group", 0]);
+      assert.ok(!sessionColumns(h.db).includes("scan_state"));
+      // A row written by a v4-era build (no scan_state column).
+      h.db
+        .prepare(
+          `INSERT INTO sessions (uuid, project_dir, cwd, branch, started_at, last_activity_at,
+                                 message_count, topic, summary, jsonl_size, jsonl_mtime)
+           VALUES ('u4', 'p', '/w', 'main', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z',
+                   3, 'topic', 'sum', 120, '2026-01-02T00:00:00Z')`,
+        )
+        .run();
+      migrate(h.db);
+      assert.equal(getCurrentSchemaVersion(h.db), CURRENT_SCHEMA_VERSION);
+      const row = h.db
+        .prepare(`SELECT uuid, cwd, branch, message_count, topic, summary, jsonl_size, scan_state FROM sessions`)
+        .get() as Record<string, unknown>;
+      assert.deepEqual(row, {
+        uuid: "u4", cwd: "/w", branch: "main", message_count: 3, topic: "topic", summary: "sum",
+        jsonl_size: 120, scan_state: null,
+      });
+      // Migrating again is a no-op.
+      migrate(h.db);
+      assert.equal(getCurrentSchemaVersion(h.db), CURRENT_SCHEMA_VERSION);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+});
+
+describe("migration v6 (the group mechanism is gone)", () => {
+  /** A repo row as a v5-era build wrote it, with the group columns. */
+  const insertV5Repo = (db: Database.Database, name: string, launch: 0 | 1, lead: 0 | 1) =>
+    db
+      .prepare(
+        `INSERT INTO repos (name, path, label, description, command, cwd, tags_json, icon,
+                            disabled, scan_enabled, custom_json, launch, lead, config_hash)
+         VALUES (?, ?, '', '', 'claude', NULL, '[]', '📁', 0, 1, '{}', ?, ?, 'h')`,
+      )
+      .run(name, `/home/u/${name}`, launch, lead);
+
+  const insertSession = (db: Database.Database, uuid: string, repo: string) =>
+    db
+      .prepare(
+        `INSERT INTO sessions (uuid, project_dir, cwd, repo_name, started_at, last_activity_at, jsonl_mtime)
+         VALUES (?, 'p', '/w', ?, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')`,
+      )
+      .run(uuid, repo);
+
+  for (const from of [4, 5] as const) {
+    test(`upgrading a v${from} DB drops launch and lead and the groups it had matched, keeping every row`, async () => {
+      const sb = await makeDbSandbox();
+      try {
+        const h = openDb(sb.dbPath);
+        openHandles.push(h);
+        if (from === 4) rewindToV4(h.db);
+        else rewindToV5(h.db);
+        assert.equal(getCurrentSchemaVersion(h.db), from);
+        assert.ok(repoColumns(h.db).includes("launch") && repoColumns(h.db).includes("lead"));
+        // A heading entry (launch 0, the group's row) and a lead member.
+        insertV5Repo(h.db, "Studio", 0, 0);
+        insertV5Repo(h.db, "Studio-web", 1, 1);
+        insertSession(h.db, "11111111-1111-4111-8111-111111111111", "Studio-web");
+        insertSession(h.db, "22222222-2222-4222-8222-222222222222", "Studio-web");
+        setMeta(h.db, "logical_groups", JSON.stringify([{ id: "studio", members: ["Studio-web"] }]));
+        setMeta(h.db, "last_scan_at", "2026-01-02T00:00:00Z");
+
+        migrate(h.db);
+
+        assert.equal(getCurrentSchemaVersion(h.db), CURRENT_SCHEMA_VERSION);
+        const cols = repoColumns(h.db);
+        assert.ok(!cols.includes("launch") && !cols.includes("lead"), cols.join(","));
+        assert.equal(getMeta(h.db, "logical_groups"), null, "the groups the scan matched are gone");
+        assert.equal(getMeta(h.db, "last_scan_at"), "2026-01-02T00:00:00Z", "other meta stays");
+        // Every entry is still there, the heading one included: it is a
+        // project now, and nothing was dropped with the columns.
+        assert.deepEqual(getAllRepos(h.db).map((r) => r.name), ["Studio", "Studio-web"]);
+        const sessions = h.db.prepare(`SELECT COUNT(*) AS c FROM sessions`).get() as { c: number };
+        assert.equal(sessions.c, 2, "the conversations are untouched");
+        // Migrating again is a no-op.
+        migrate(h.db);
+        assert.equal(getCurrentSchemaVersion(h.db), CURRENT_SCHEMA_VERSION);
+      } finally {
+        await sb.cleanup();
+      }
+    });
+  }
+});
+
+describe("migration v7 (repos.pin)", () => {
+  test("a fresh DB has the column; an entry written without it is not pinned", async () => {
+    const sb = await makeDbSandbox();
+    try {
+      const h = openDb(sb.dbPath);
+      openHandles.push(h);
+      assert.ok(repoColumns(h.db).includes("pin"), repoColumns(h.db).join(","));
+      upsertRepo(h.db, baseRepoInsert()); // no pin given
+      assert.equal(getAllRepos(h.db)[0].pin, 0);
     } finally {
       await sb.cleanup();
     }
   });
 
-  test("upsertRepo round-trips lead and updates it on conflict", async () => {
+  test("upgrading a v6 DB keeps its rows and leaves them unpinned", async () => {
     const sb = await makeDbSandbox();
     try {
       const h = openDb(sb.dbPath);
       openHandles.push(h);
-      upsertRepo(h.db, baseRepoInsert({ lead: 1 }));
-      assert.equal(getAllRepos(h.db)[0].lead, 1);
-      upsertRepo(h.db, baseRepoInsert({ lead: 0 }));
-      assert.equal(getAllRepos(h.db)[0].lead, 0);
+      rewindToV6(h.db);
+      assert.equal(getCurrentSchemaVersion(h.db), 6);
+      assert.ok(!repoColumns(h.db).includes("pin"));
+      // A row written by a v6-era build (no pin column).
+      h.db
+        .prepare(
+          `INSERT INTO repos (name, path, label, description, command, cwd, tags_json, icon,
+                              disabled, scan_enabled, custom_json, config_hash)
+           VALUES ('old', '/home/u/old', 'Old', 'd', 'claude', NULL, '[]', '📁', 0, 1, '{}', 'h')`,
+        )
+        .run();
+      migrate(h.db);
+      assert.equal(getCurrentSchemaVersion(h.db), CURRENT_SCHEMA_VERSION);
+      const [row] = getAllRepos(h.db);
+      assert.deepEqual({ name: row.name, label: row.label, pin: row.pin }, { name: "old", label: "Old", pin: 0 });
+      // upsertRepo can pin it afterwards, and reading it back says so.
+      upsertRepo(h.db, baseRepoInsert({ name: "old", path: "/home/u/old", pin: 1 }));
+      assert.equal(getAllRepos(h.db)[0].pin, 1);
+      // Migrating again is a no-op.
+      migrate(h.db);
+      assert.equal(getCurrentSchemaVersion(h.db), CURRENT_SCHEMA_VERSION);
     } finally {
       await sb.cleanup();
     }
