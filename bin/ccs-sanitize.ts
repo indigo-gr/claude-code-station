@@ -2,10 +2,12 @@
  * ccs-sanitize.ts — Shared input-sanitization helpers for ccs.
  *
  * Single source of truth for the shell-metacharacter policy and control
- * character stripping. Two consumers:
+ * character stripping. Consumers:
  *   - ccs-config.ts: rejects repos.yml fields at load time (trusted-ish input)
  *   - ccs-scan.ts:   normalizes session JSONL fields at intake (untrusted
  *     input — any process able to write ~/.claude/projects can plant values)
+ *   - the modules that write a line to stderr: a value kept as written
+ *     (a repos.yml name or path) is escaped on its way out (textForTerminal)
  *
  * Threat model (audit H-1 / NEW-1, 2026-06-12): session `cwd`/`topic` reach
  * the fzf list, the preview pane, and the Ctrl-Y clipboard command. Shell
@@ -93,16 +95,60 @@ export function pathForDisplay(path: string): string {
 // newlines. C0 is already written as \uXXXX by JSON.stringify.
 const JSON_RAW_CONTROLS_RE = new RegExp(`[${DEL_AND_C1}${REORDER_MARKS}\\u2028\\u2029]`, "g");
 
+// The same characters, plus C0 — what a value written into a notice has to
+// escape itself. \n and \t are in it: a value stands for one word of a
+// line, and one that carries its own line break could draw a second line.
+const TEXT_RAW_CONTROLS_RE = new RegExp(
+  `[\\x00-\\x1f${DEL_AND_C1}${REORDER_MARKS}\\u2028\\u2029]`,
+  "g",
+);
+
+// The same without \n: for a notice that is several lines of ccs's own (or
+// a library's) making. \r stays in the list — on its own it draws over the
+// line already written.
+const LINES_RAW_CONTROLS_RE = new RegExp(
+  `[\\x00-\\x09\\x0b-\\x1f${DEL_AND_C1}${REORDER_MARKS}\\u2028\\u2029]`,
+  "g",
+);
+
+const asEscape = (c: string): string => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0");
+
 /**
  * JSON.stringify, with the characters above written as `\uXXXX`. The parsed
  * value is the same; only the bytes on the terminal differ. These characters
  * can only appear inside JSON strings, so the escape is always valid JSON.
  */
 export function jsonForTerminal(value: unknown): string {
-  return JSON.stringify(value).replace(
-    JSON_RAW_CONTROLS_RE,
-    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
-  );
+  return JSON.stringify(value).replace(JSON_RAW_CONTROLS_RE, asEscape);
+}
+
+/**
+ * A line of ccs's own text on its way to stderr, with every character a
+ * terminal acts on written as `\uXXXX`: C0 (ESC among them), DEL, C1, the
+ * marks that reorder text and U+2028–U+2029. Notices carry values a user
+ * wrote in `repos.yml` (a `name`, a `path`, the text of a YAML error), and
+ * those are shown as they were written, not cleaned — so they are escaped
+ * here instead, at the one place the line leaves for the terminal.
+ *
+ * Only characters a terminal acts on change: an ordinary name (Japanese,
+ * emoji) is left exactly as it is. The counterpart for machine output is
+ * jsonForTerminal; keys, cache values and `--json` are not touched by either.
+ */
+export function textForTerminal(text: string): string {
+  return text.replace(TEXT_RAW_CONTROLS_RE, asEscape);
+}
+
+/**
+ * The same for a notice that is allowed to be several lines: the line
+ * breaks stay, everything else a terminal acts on is written as `\uXXXX`.
+ * The text of a YAML error is such a notice — the parser points at the line
+ * it stopped on, under the line itself, and run together it cannot be read.
+ * The values a line carries are escaped before they go in (textForTerminal),
+ * so a line break here is always ccs's own or the parser's, never one a
+ * user's value brought.
+ */
+export function linesForTerminal(text: string): string {
+  return text.replace(LINES_RAW_CONTROLS_RE, asEscape);
 }
 
 /**

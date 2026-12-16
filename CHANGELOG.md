@@ -6,6 +6,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] — 2026-12-16
+
+### Fixed
+- **A name or a path written in `repos.yml` can no longer take over the terminal through a notice.** A notice on stderr naming such a value — a folder that is not there, a line `repos.yml` could not be read — passed it on as written, so an escape sequence or a mark that reorders text acted on the terminal. Those characters are now written as `\uXXXX`, as `--json` already did; an ordinary name in Japanese or with emoji looks exactly as before.
+- **A switch on the settings page that could not be saved says so.** Clicking Updates or Top row drew the page again with the old value and no word about it; the guide line now says it was not saved, as the language switch already did. The line is also short enough to be read whole at 120 columns: its end, the command to run, used to be cut off.
+- **Switching the language leaves no files behind in the temporary folder.** `ccs` starts again in the new language in place of itself, so the files of the run that ended — the refresh's messages and its result file — were left where they were. They are taken away before the restart.
+- **A conversation reached through a link into a hidden folder is hidden too.** With `defaults.hide_sessions_under` set, a conversation whose folder was written as a path that only resolves into a hidden folder was still listed; now the resolved path is compared as well, whichever side holds the link.
+- **"Projects cannot be removed from the list" stays on the screen until a key is pressed, whatever your shell is.** The line was shown by a wait that only bash reads the same way, so under zsh (the default on macOS) it flashed by before it could be read.
+- **Closing the terminal while the list is refreshing no longer holds up the next refreshes.** The refresh was killed with the terminal and left its lock (`~/.cache/ccs/scan.lock`) behind, so for 5 minutes every `ccs` skipped its refresh and showed the old list. A lock whose process is gone is now taken over at once.
+
 ## [0.7.1] — 2026-12-15
 
 ### Breaking

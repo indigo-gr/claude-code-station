@@ -26,7 +26,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { ConfigError } from "./ccs-config.ts";
-import { jsonForTerminal } from "./ccs-sanitize.ts";
+import { jsonForTerminal, linesForTerminal, textForTerminal } from "./ccs-sanitize.ts";
 import { t } from "./ccs-i18n.ts";
 
 // ---------------------------------------------------------------------------
@@ -291,10 +291,13 @@ export function emit(command: string, outcome: Outcome, json: boolean): number {
       jsonForTerminal(envelope(command, outcome.status, outcome.reasons, body)) + "\n",
     );
   }
-  if (outcome.note) process.stderr.write(`[ccs] ${outcome.note}\n`);
+  // The note and a reason's detail can hold a repos.yml value (a name, a
+  // path, a YAML error): on the terminal they are escaped, while the --json
+  // answer above keeps them as written (jsonForTerminal escapes its own).
+  if (outcome.note) process.stderr.write(`[ccs] ${linesForTerminal(outcome.note)}\n`);
   else if (outcome.status !== "ok") {
     const words = outcome.reasons
-      .map((r) => (r.detail ? `${r.code} (${r.detail})` : r.code))
+      .map((r) => (r.detail ? `${r.code} (${textForTerminal(r.detail)})` : r.code))
       .join(", ");
     process.stderr.write(`[ccs] ${command}: ${outcome.status}: ${words}\n`);
   }

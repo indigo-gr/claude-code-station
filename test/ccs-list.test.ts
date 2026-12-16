@@ -11,7 +11,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -1245,9 +1245,22 @@ describe("ccs-list — display hardening", () => {
 // ---------------------------------------------------------------------------
 
 describe("sessionShown() — the folders a conversation may sit in", () => {
-  test("the table: present, gone, outside $HOME, hidden, links, name prefixes, NFC/NFD, a file", async () => {
-    const root = await mkdtemp(join(tmpdir(), "ccs-gate-"));
+  // The same table twice, over the two shapes a temp root comes in. On macOS
+  // mkdtemp gives a path under a link (/var -> /private/var), so every folder
+  // in it has a realpath of its own; on Linux, and here through realpath, the
+  // path is already the real one. A link into a hidden folder has to be
+  // caught in both: with the resolved root nothing differs from how it is
+  // written, which is where a gate that only keeps changed realpaths lets the
+  // link through. Neither shape may be dropped — the link one is what people
+  // on macOS actually run.
+  for (const [how, asRoot] of [
+    ["as mkdtemp gives it", (made: string) => made],
+    ["through realpath", (made: string) => realpathSync(made)],
+  ] as const) {
+  test(`the table (root ${how}): present, gone, outside $HOME, hidden, links, name prefixes, NFC/NFD, a file`, async () => {
+    const made = await mkdtemp(join(tmpdir(), "ccs-gate-"));
     try {
+      const root = asRoot(made);
       const home = join(root, "home");
       const w = join(home, "w");
       const w2 = join(home, "w-2");
@@ -1298,8 +1311,35 @@ describe("sessionShown() — the folders a conversation may sit in", () => {
       // Nothing is hidden when the setting is empty.
       const open = sessionGate(home, []);
       assert.equal(sessionShown(inHidden, open), true, "with no hidden folders it shows");
+      // The gate keeps a resolved path for the hidden folder either way, so
+      // the realpath comparison in sessionShown is never skipped.
+      assert.deepEqual(gate.hideUnderReal, [realpathSync(hidden)], "the hidden folder's resolved path is kept");
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await rm(made, { recursive: true, force: true });
+    }
+  });
+  }
+
+  // With a hidden folder set, every row needs its resolved path, and a list
+  // repeats the same cwd many times: the gate asks the filesystem once per
+  // folder and remembers the answer, as it already did for the stat.
+  test("each folder is resolved once: the answer is remembered, and a gone folder keeps its own path", async () => {
+    const made = await mkdtemp(join(tmpdir(), "ccs-gate-"));
+    try {
+      const home = join(made, "home");
+      const hidden = join(home, "hidden");
+      const w = join(home, "w");
+      for (const d of [hidden, w]) await mkdir(d, { recursive: true });
+      const gate = sessionGate(home, [hidden]);
+      const first = gate.realOf(w);
+      assert.equal(first, realpathSync(w), "the folder as the filesystem has it");
+      await rm(w, { recursive: true, force: true });
+      assert.equal(gate.realOf(w), first, "asked once: the answer does not change with the folder");
+      // A folder that was never there answers with the path as written.
+      const gone = join(home, "never");
+      assert.equal(gate.realOf(gone), gone);
+    } finally {
+      await rm(made, { recursive: true, force: true });
     }
   });
 });

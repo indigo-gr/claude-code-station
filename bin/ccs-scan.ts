@@ -20,6 +20,7 @@ import {
   closeSync,
   existsSync,
   openSync,
+  readFileSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -37,7 +38,7 @@ import {
   type RepoRow,
 } from "./ccs-db.ts";
 import { maskSecrets } from "./ccs-secrets.ts";
-import { stripControlChars } from "./ccs-sanitize.ts";
+import { linesForTerminal, stripControlChars, textForTerminal } from "./ccs-sanitize.ts";
 import { nowIso } from "./ccs-utils.ts";
 import { scanSessions } from "./ccs-scan-sessions.ts";
 import { pathToFileURL } from "node:url";
@@ -489,7 +490,12 @@ async function scanOneRepo(
     const errMsg = err instanceof Error ? err.message : String(err);
     const maskedErr = maskSecrets(errMsg);
     stats.scan_error = maskedErr;
-    process.stderr.write(`[ccs-scan] ${repo.name}: ${maskedErr}\n`);
+    // repo.name is a repos.yml value, kept as written everywhere it is a
+    // key, so here it is escaped down to one inert word; git's own message
+    // may be several lines and keeps them.
+    process.stderr.write(
+      `[ccs-scan] ${textForTerminal(repo.name)}: ${linesForTerminal(maskedErr)}\n`,
+    );
   }
 
   stats.scan_duration_ms = Date.now() - start;
@@ -651,7 +657,7 @@ async function scanAllRepos(
     if (res.status === "rejected") {
       errored++;
       process.stderr.write(
-        `[ccs-scan] unexpected rejection: ${String(res.reason)}\n`,
+        `[ccs-scan] unexpected rejection: ${linesForTerminal(String(res.reason))}\n`,
       );
     }
   }
@@ -674,9 +680,27 @@ async function scanAllRepos(
 // scan simply skips while the first holds the lock.
 const LOCK_STALE_MS = 5 * 60 * 1000; // scans run in seconds; 5min = crashed
 
+/**
+ * Whether the process a lock names is gone: a scan killed half way (its terminal
+ * was closed) cannot remove its lock, and waiting out LOCK_STALE_MS would leave
+ * every list opened meanwhile on the old cache. A lock with no pid to read (its
+ * writer has only just created it) and a pid that is alive, even another
+ * user's, count as held.
+ */
+function lockHolderGone(lockPath: string): boolean {
+  const pid = Number(/^(\d+) /.exec(readFileSync(lockPath, "utf-8"))?.[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0); // signal 0: only asks whether it is there
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
 function acquireScanLock(cacheDir: string): (() => void) | null {
   const lockPath = join(cacheDir, "scan.lock");
-  // Two attempts: the second runs only after removing a stale lock. If yet
+  // Two attempts: the second runs only after removing a dead or stale lock. If yet
   // another process wins the recreate race in between, its lock is fresh and
   // we correctly yield.
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -694,8 +718,9 @@ function acquireScanLock(cacheDir: string): (() => void) | null {
     } catch {
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs <= LOCK_STALE_MS) return null; // held
-        unlinkSync(lockPath); // stale (crashed scan) — take over
+        const stale = Date.now() - st.mtimeMs > LOCK_STALE_MS;
+        if (!stale && !lockHolderGone(lockPath)) return null; // held
+        unlinkSync(lockPath); // a crashed or killed scan's — take over
       } catch {
         // lock vanished between open and stat — loop and retry the create
       }
@@ -844,7 +869,7 @@ async function main(): Promise<{ code: number; out: string }> {
     return { code: 0, out };
   } catch (err) {
     process.stderr.write(
-      `[ccs-scan] fatal: ${err instanceof Error ? err.message : String(err)}\n`,
+      `[ccs-scan] fatal: ${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`,
     );
     return { code: 1, out: "" };
   }
@@ -862,7 +887,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     },
     (err) => {
       process.stderr.write(
-        `[ccs-scan] fatal: ${err instanceof Error ? err.message : String(err)}\n`,
+        `[ccs-scan] fatal: ${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`,
       );
       process.exit(1);
     },

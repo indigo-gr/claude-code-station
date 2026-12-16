@@ -21,7 +21,12 @@ import type Database from "better-sqlite3";
 
 import { getAllRepos, type RepoRow } from "./ccs-db.ts";
 import { maskSecrets } from "./ccs-secrets.ts";
-import { sanitizeSessionCwd, stripControlChars } from "./ccs-sanitize.ts";
+import {
+  linesForTerminal,
+  sanitizeSessionCwd,
+  stripControlChars,
+  textForTerminal,
+} from "./ccs-sanitize.ts";
 import { extractText, nowIso, MAX_JSONL_SIZE, UUID_RE } from "./ccs-utils.ts";
 
 // ---------------------------------------------------------------------------
@@ -555,8 +560,11 @@ export async function scanSessions(
           });
           indexed++;
         } catch (err) {
+          // Node names the file it could not read, so the conversation's own
+          // folder — a name ccs did not write — ends up on this line.
           process.stderr.write(
-            `[ccs-scan] session ${uuid}: ${err instanceof Error ? err.message : String(err)}\n`,
+            `[ccs-scan] session ${textForTerminal(uuid)}: ` +
+              `${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`,
           );
         }
       }

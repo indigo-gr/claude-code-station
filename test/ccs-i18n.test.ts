@@ -808,6 +808,7 @@ const FZF_ACTION_KEYS = [
   "list_action_help_label",
   "list_action_lang_locked",
   "list_action_lang_failed",
+  "list_action_toggle_failed",
   "list_guide_enter",
   "list_toggle_update",
   "list_toggle_row",

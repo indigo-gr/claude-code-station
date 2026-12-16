@@ -21,7 +21,13 @@ import { parseDocument, isSeq } from "yaml";
 
 import { ensureConfigDir, getPaths, loadConfig } from "./ccs-config.ts";
 import { EditStop, runEditSync } from "./ccs-config-edit.ts";
-import { hasControlChars, hasShellMetachars, jsonForTerminal } from "./ccs-sanitize.ts";
+import {
+  hasControlChars,
+  hasShellMetachars,
+  jsonForTerminal,
+  linesForTerminal,
+  textForTerminal,
+} from "./ccs-sanitize.ts";
 import { pathToFileURL } from "node:url";
 import { t } from "./ccs-i18n.ts";
 
@@ -302,7 +308,7 @@ async function cliAppend(): Promise<number> {
   const paths = getPaths();
   appendAndValidate(paths.reposYml, candidates);
   process.stderr.write(
-    `${t("init_added", { n: candidates.length, file: paths.reposYml })}\n`,
+    `${t("init_added", { n: candidates.length, file: textForTerminal(paths.reposYml) })}\n`,
   );
   return 0;
 }
@@ -329,7 +335,7 @@ async function main(): Promise<number> {
     return 1;
   } catch (err) {
     process.stderr.write(
-      `[ccs-init] ${err instanceof Error ? err.message : String(err)}\n`,
+      `[ccs-init] ${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`,
     );
     return 1;
   }
@@ -347,7 +353,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     },
     (err) => {
       process.stderr.write(
-        `[ccs-init] fatal: ${err instanceof Error ? err.message : String(err)}\n`,
+        `[ccs-init] fatal: ${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`,
       );
       process.exit(1);
     },

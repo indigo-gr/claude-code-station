@@ -24,7 +24,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ConfigError } from "./ccs-config.js";
-import { jsonForTerminal } from "./ccs-sanitize.js";
+import { jsonForTerminal, linesForTerminal, textForTerminal } from "./ccs-sanitize.js";
 import { t } from "./ccs-i18n.js";
 // ---------------------------------------------------------------------------
 // Shapes
@@ -169,11 +169,14 @@ export function emit(command, outcome, json) {
         const body = outcome.status === "ok" ? outcome.body : undefined;
         process.stdout.write(jsonForTerminal(envelope(command, outcome.status, outcome.reasons, body)) + "\n");
     }
+    // The note and a reason's detail can hold a repos.yml value (a name, a
+    // path, a YAML error): on the terminal they are escaped, while the --json
+    // answer above keeps them as written (jsonForTerminal escapes its own).
     if (outcome.note)
-        process.stderr.write(`[ccs] ${outcome.note}\n`);
+        process.stderr.write(`[ccs] ${linesForTerminal(outcome.note)}\n`);
     else if (outcome.status !== "ok") {
         const words = outcome.reasons
-            .map((r) => (r.detail ? `${r.code} (${r.detail})` : r.code))
+            .map((r) => (r.detail ? `${r.code} (${textForTerminal(r.detail)})` : r.code))
             .join(", ");
         process.stderr.write(`[ccs] ${command}: ${outcome.status}: ${words}\n`);
     }

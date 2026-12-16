@@ -101,20 +101,32 @@ export interface SessionGate {
   homeReal: string;
   /** defaults.hide_sessions_under, `~` expanded and resolved. */
   hideUnder: string[];
-  /** The same folders through realpath, where they exist. */
+  /**
+   * The same folders through realpath, where they exist — the written path
+   * included when realpath gives it back unchanged, so a link that points
+   * into a hidden folder is caught whether or not the hidden folder is
+   * itself a link. Empty only when nothing is hidden (or no hidden folder
+   * is there).
+   */
   hideUnderReal: string[];
   /** statSync by folder, asked once per folder (a list repeats cwds). */
   isDir: (dir: string) => boolean;
+  /**
+   * realpathSync by folder, asked once per folder like isDir: with a hidden
+   * folder set every row needs its resolved path, and a list repeats cwds.
+   * A folder that cannot be resolved (gone) answers with the path as written.
+   */
+  realOf: (dir: string) => string;
 }
 
 export function sessionGate(home: string, hideUnder: readonly string[]): SessionGate {
   const seen = new Map<string, boolean>();
+  const seenReal = new Map<string, string>();
   const hide = hideUnder.map((d) => resolve(d));
   const real: string[] = [];
   for (const d of hide) {
     try {
-      const r = realpathSync(d);
-      if (r !== d) real.push(r);
+      real.push(realpathSync(d));
     } catch {
       // absent folder: the written path above is all there is to compare
     }
@@ -142,6 +154,18 @@ export function sessionGate(home: string, hideUnder: readonly string[]): Session
       seen.set(dir, ok);
       return ok;
     },
+    realOf: (dir) => {
+      const known = seenReal.get(dir);
+      if (known !== undefined) return known;
+      let real = dir;
+      try {
+        real = realpathSync(dir);
+      } catch {
+        // gone since it was stat'ed: the path as written is all there is
+      }
+      seenReal.set(dir, real);
+      return real;
+    },
   };
 }
 
@@ -165,15 +189,11 @@ export function sessionShown(cwd: string | null | undefined, gate: SessionGate):
   const underHome = atOrUnder(path, gate.home);
   // realpath only when the answer can still change: the folder is not inside
   // $HOME as written (a home reached through a link — macOS /var ->
-  // /private/var — is the same folder, and its conversations must stay), or a
-  // hidden folder is itself a link. Otherwise no extra call per row.
+  // /private/var — is the same folder, and its conversations must stay), or
+  // there is a hidden folder to compare against — the written cwd may be a
+  // link into it. With nothing hidden, no extra call per row.
   if (!underHome || gate.hideUnderReal.length > 0) {
-    let real = path;
-    try {
-      real = realpathSync(path);
-    } catch {
-      // gone between the stat above and here: treated as the written path
-    }
+    const real = gate.realOf(path);
     if (!underHome && !atOrUnder(real, gate.homeReal)) return false;
     if (gate.hideUnderReal.some((d) => atOrUnder(real, d))) return false;
   }

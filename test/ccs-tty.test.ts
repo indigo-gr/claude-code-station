@@ -12,8 +12,8 @@
 
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, writeFile, readFile, stat } from "node:fs/promises";
-import { readFileSync, realpathSync } from "node:fs";
+import { mkdtemp, rm, mkdir, writeFile, appendFile, readFile, stat } from "node:fs/promises";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -25,6 +25,7 @@ import { DEAD_REGISTRY, startRegistry, waitFor } from "./tty/fake_registry.ts";
 // installed tarball) to compare; the default is this checkout.
 const CCS_BIN = process.env.CCS_TEST_BIN ?? fileURLToPath(new URL("../bin/ccs", import.meta.url));
 const LIST_TS = fileURLToPath(new URL("../bin/ccs-list.ts", import.meta.url));
+const SCAN_TS = fileURLToPath(new URL("../bin/ccs-scan.ts", import.meta.url));
 const HARNESS = fileURLToPath(new URL("./tty/ccs_tty.py", import.meta.url));
 
 function skipReason(): string | false {
@@ -146,6 +147,8 @@ type Step =
   | { wait_gone: string; timeout?: number }
   | { send: string }
   | { settle: number; timeout?: number }
+  | { wait_file: string; timeout?: number }
+  | { hangup: true }
   | { snap: string }
   | { exit: number };
 
@@ -785,6 +788,65 @@ describe("the update check on a pty (fake registry)", { skip: reason }, () => {
       assert.deepEqual(await reg.requests(), []);
     } finally {
       reg.stop();
+      await sb.cleanup();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A scan that dies with its terminal
+// ---------------------------------------------------------------------------
+
+// Closing the terminal kills the scan running behind the picker, and a scan
+// killed half way cannot remove its own lock. The lock left behind must not
+// make the next launches skip their scan and show an old list.
+describe("a scan hung up with its terminal (pty)", { skip: reason }, () => {
+  test("leaves its lock behind, and the next scan takes it over instead of skipping", async () => {
+    const sb = await makeTtySandbox();
+    const cacheCcs = join(sb.home, ".cache", "ccs");
+    const lockPath = join(cacheCcs, "scan.lock");
+    const gitStub = join(sb.stubBin, "git");
+    const locked = "ほかの読み込みが動いている"; // scan_locked, ja
+    try {
+      // 1. The first launch scans in the foreground and builds the cache DB.
+      //    Only once there is a DB does a launch scan in the background, and
+      //    only a background scan can be hung up with the terminal.
+      const first = await runTty(sb, [120, 36], [...OPEN, { send: ESC }, { exit: 20 }]);
+      assert.equal(first.error, null, first.tail.join("\n"));
+      assert.equal(existsSync(join(cacheCcs, "state.db")), true, "the first launch must leave a DB");
+      assert.equal(existsSync(lockPath), false, "a scan that finishes releases its lock");
+
+      // 2. A git that takes its time holds the background scan (one
+      //    `git rev-parse` per repo) on the lock long enough to catch it
+      //    there; then close the terminal.
+      //    An entry the cache has never seen: the others were scanned a moment
+      //    ago, and a scan leaves those alone (no git, over in an instant).
+      await mkdir(join(sb.home, "new-entry"), { recursive: true });
+      await appendFile(join(sb.home, ".config", "ccs", "repos.yml"), "  - name: new-entry\n    path: ~/new-entry\n");
+      await writeFile(gitStub, "#!/usr/bin/env bash\nsleep 5\nexit 1\n", { mode: 0o755 });
+      const hungUp = await runTty(sb, [120, 36], [
+        { wait_file: lockPath, timeout: 30 },
+        { hangup: true },
+        { exit: 20 },
+      ]);
+      assert.equal(hungUp.error, null, hungUp.tail.join("\n"));
+      assert.equal(existsSync(lockPath), true, "a scan killed half way cannot remove its own lock");
+      const holder = Number(/^(\d+) /.exec(readFileSync(lockPath, "utf-8"))?.[1]);
+      assert.ok(Number.isSafeInteger(holder) && holder > 0, "the lock must name the pid that took it");
+
+      // 3. The very next scan must run, not wait out the 5 minutes. A quick
+      //    git again, so this one is only as slow as a real scan.
+      await writeFile(gitStub, "#!/usr/bin/env bash\nexit 1\n", { mode: 0o755 });
+      const next = spawnSync(process.execPath, [SCAN_TS, "--quiet", "--no-sessions"], {
+        encoding: "utf-8",
+        env: sb.env,
+        cwd: sb.home,
+        timeout: 60_000,
+      });
+      assert.equal(next.status, 0, next.stderr);
+      assert.ok(!next.stderr.includes(locked), `the next scan was skipped:\n${next.stderr}`);
+      assert.equal(existsSync(lockPath), false, "the scan that takes the lock over releases it again");
+    } finally {
       await sb.cleanup();
     }
   });

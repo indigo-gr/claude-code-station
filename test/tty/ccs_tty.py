@@ -30,6 +30,14 @@ steps.json is a list of objects, run in order:
                                       `text` alone); the column counts cells
     {"unlink": "/path"}               remove a file (gone already is fine), to
                                       change the world under a running ccs
+    {"wait_file": "/path", "timeout": 10}
+                                      wait until a file is there, to catch work
+                                      a background job is in the middle of
+    {"hangup": true}                  close the terminal: the kernel then sends
+                                      SIGHUP to the foreground process group,
+                                      as closing a terminal window does. Nothing
+                                      is read from the terminal afterwards, so
+                                      no later step may snap or wait on text
     {"snap": "name"}                  record the screen under `name`
     {"exit": 10}                      wait (seconds) for the process to end
 
@@ -466,6 +474,36 @@ def main() -> int:
                     os.unlink(st["unlink"])
                 except FileNotFoundError:
                     pass
+            elif "wait_file" in st:
+                path = st["wait_file"]
+                if not wait_until(lambda: os.path.exists(path), st.get("timeout", 15)):
+                    result["error"] = f"timeout waiting for the file {path!r}"
+                    break
+            elif "hangup" in st:
+                # Dropping the master side is a real hangup: the kernel sends
+                # SIGHUP to the pty's foreground process group. A shell started
+                # without job control keeps its background jobs in that same
+                # group, so work running behind the picker is hung up too.
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                alive = False  # nothing more to read from a closed terminal
+                # If the group is still there a moment later, send the same
+                # signal by hand, so the test does not rest on how a particular
+                # kernel delivers the carrier loss.
+                end = time.time() + 1.0
+                while time.time() < end:
+                    try:
+                        os.killpg(os.getpgid(pid), 0)
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+                else:
+                    try:
+                        os.killpg(os.getpgid(pid), signal.SIGHUP)
+                    except OSError:
+                        pass
             elif "settle" in st:
                 quiet = st["settle"]
                 end = time.time() + st.get("timeout", 15)

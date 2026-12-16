@@ -18,8 +18,8 @@ import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 
-import { SHELL_METACHARS } from "./ccs-sanitize.ts";
-import { isLanguageSetting, t, type LanguageSetting } from "./ccs-i18n.ts";
+import { linesForTerminal, SHELL_METACHARS, textForTerminal } from "./ccs-sanitize.ts";
+import { isLanguageSetting, t, type LanguageSetting, type Vars } from "./ccs-i18n.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -135,8 +135,14 @@ export interface ConfigWarning {
 
 export type WarningSink = (w: ConfigWarning) => void;
 
-/** The launcher's sink: each warning as one stderr line, as before. */
-const consoleSink: WarningSink = (w) => console.warn(w.message);
+/**
+ * The launcher's sink: each warning as one stderr line, as before. The
+ * message is built by cfgText, which escapes the values it carries; what
+ * is left — ccs's own words and the line breaks of a parser's error — is
+ * passed on, with anything else a terminal acts on escaped here too. The
+ * warning itself is handed to other callers (ccs doctor, --json) as it is.
+ */
+const consoleSink: WarningSink = (w) => console.warn(linesForTerminal(w.message));
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -250,6 +256,26 @@ export function isUnderHome(absPath: string): boolean {
   return physical === physicalHome || physical.startsWith(physicalHome + "/");
 }
 
+/**
+ * The values of a notice about repos.yml, escaped for the terminal: a value
+ * written there is kept as written wherever it is used, so on the screen it
+ * must not be able to act on the terminal or to start a line of its own
+ * (textForTerminal). Every notice in this file passes its values through
+ * here — the one gate for what a notice carries out of repos.yml.
+ *
+ * `reason` is the one exception. It is the text of the error the YAML
+ * parser or the filesystem gave — several lines, with a pointer under the
+ * line it stopped on — and run together it cannot be read, so its own line
+ * breaks stay and the rest is escaped (linesForTerminal).
+ */
+function safeVars(vars: Vars): Vars {
+  const safe: Vars = {};
+  for (const [name, value] of Object.entries(vars)) {
+    safe[name] = name === "reason" ? linesForTerminal(String(value)) : textForTerminal(String(value));
+  }
+  return safe;
+}
+
 // SHELL_METACHARS is shared with the session-intake sanitizer; see
 // ccs-sanitize.ts for the policy rationale.
 
@@ -261,7 +287,7 @@ function rejectShellMetachars(
 ): void {
   if (SHELL_METACHARS.test(value)) {
     throw new ConfigError(
-      t("cfg_metachars", { file: reposYmlPath, where: `repos[${idx}].${field}`, got: JSON.stringify(value) }),
+      t("cfg_metachars", safeVars({ file: reposYmlPath, where: `repos[${idx}].${field}`, got: JSON.stringify(value) })),
       field === "command" ? "command_unsafe" : "path_unsafe",
       idx,
     );
@@ -352,7 +378,7 @@ function readBoolean(
   if (value === undefined) return fallback;
   if (typeof value !== "boolean") {
     throw new ConfigError(
-      t("cfg_must_be_bool", { file: reposYmlPath, where: `repos[${index}].${key}`, got: JSON.stringify(value) }),
+      t("cfg_must_be_bool", safeVars({ file: reposYmlPath, where: `repos[${index}].${key}`, got: JSON.stringify(value) })),
       "entry_invalid",
       index,
     );
@@ -370,7 +396,7 @@ function warnUnknownKeys(
     if (!known.has(key) && !GONE_GROUP_KEYS.has(key) && !GONE_DEFAULT_KEYS.has(key)) {
       sink({
         code: "unknown_key",
-        message: t("cfg_unknown_key", { key, where: context }),
+        message: t("cfg_unknown_key", safeVars({ key, where: context })),
       });
     }
   }
@@ -417,7 +443,7 @@ function resolveRepoEntry(
 ): RepoEntry {
   if (!isPlainObject(raw)) {
     throw new ConfigError(
-      t("cfg_must_be_object", { file: reposYmlPath, where: `repos[${index}]` }),
+      t("cfg_must_be_object", safeVars({ file: reposYmlPath, where: `repos[${index}]` })),
       "entry_invalid",
       index,
     );
@@ -427,7 +453,7 @@ function resolveRepoEntry(
   const name = raw.name;
   if (typeof name !== "string" || name.length === 0) {
     throw new ConfigError(
-      t("cfg_name_required", { file: reposYmlPath, where: `repos[${index}].name` }),
+      t("cfg_name_required", safeVars({ file: reposYmlPath, where: `repos[${index}].name` })),
       "entry_invalid",
       index,
     );
@@ -437,7 +463,7 @@ function resolveRepoEntry(
   // metacharacters and control chars (incl. ESC) are rejected outright.
   if (SHELL_METACHARS.test(name)) {
     throw new ConfigError(
-      t("cfg_name_unsafe", { file: reposYmlPath, where: `repos[${index}].name`, got: JSON.stringify(name) }),
+      t("cfg_name_unsafe", safeVars({ file: reposYmlPath, where: `repos[${index}].name`, got: JSON.stringify(name) })),
       "name_unsafe",
       index,
     );
@@ -450,7 +476,7 @@ function resolveRepoEntry(
   if (raw.path !== undefined) {
     if (typeof raw.path !== "string") {
       throw new ConfigError(
-        t("cfg_must_be_string", { file: reposYmlPath, where: `repos[${index}].path` }),
+        t("cfg_must_be_string", safeVars({ file: reposYmlPath, where: `repos[${index}].path` })),
         "entry_invalid",
         index,
       );
@@ -458,7 +484,7 @@ function resolveRepoEntry(
     resolvedPath = resolve(expandPath(raw.path));
     if (!isUnderHome(resolvedPath)) {
       throw new ConfigError(
-        t("cfg_outside_home", { file: reposYmlPath, where: `repos[${index}].path`, path: String(raw.path) }),
+        t("cfg_outside_home", safeVars({ file: reposYmlPath, where: `repos[${index}].path`, path: String(raw.path) })),
         "path_outside_home",
         index,
       );
@@ -467,7 +493,7 @@ function resolveRepoEntry(
     if (!disabled && !existsSync(resolvedPath)) {
       sink({
         code: "path_missing",
-        message: t("cfg_path_missing", { path: String(raw.path), where: `repos[${index}]`, name }),
+        message: t("cfg_path_missing", safeVars({ path: String(raw.path), where: `repos[${index}]`, name })),
       });
     }
   }
@@ -477,7 +503,7 @@ function resolveRepoEntry(
   if (raw.cwd !== undefined) {
     if (typeof raw.cwd !== "string") {
       throw new ConfigError(
-        t("cfg_must_be_string", { file: reposYmlPath, where: `repos[${index}].cwd` }),
+        t("cfg_must_be_string", safeVars({ file: reposYmlPath, where: `repos[${index}].cwd` })),
         "entry_invalid",
         index,
       );
@@ -485,7 +511,7 @@ function resolveRepoEntry(
     resolvedCwd = resolve(expandPath(raw.cwd));
     if (!isUnderHome(resolvedCwd)) {
       throw new ConfigError(
-        t("cfg_outside_home", { file: reposYmlPath, where: `repos[${index}].cwd`, path: String(raw.cwd) }),
+        t("cfg_outside_home", safeVars({ file: reposYmlPath, where: `repos[${index}].cwd`, path: String(raw.cwd) })),
         "path_outside_home",
         index,
       );
@@ -498,7 +524,7 @@ function resolveRepoEntry(
   if (raw.command !== undefined) {
     if (typeof raw.command !== "string") {
       throw new ConfigError(
-        t("cfg_must_be_string", { file: reposYmlPath, where: `repos[${index}].command` }),
+        t("cfg_must_be_string", safeVars({ file: reposYmlPath, where: `repos[${index}].command` })),
         "entry_invalid",
         index,
       );
@@ -530,7 +556,7 @@ function resolveRepoEntry(
   if (raw.label !== undefined && raw.label !== null) {
     if (typeof raw.label !== "string") {
       throw new ConfigError(
-        t("cfg_must_be_string", { file: reposYmlPath, where: `repos[${index}].label` }),
+        t("cfg_must_be_string", safeVars({ file: reposYmlPath, where: `repos[${index}].label` })),
         "entry_invalid",
         index,
       );
@@ -543,7 +569,7 @@ function resolveRepoEntry(
   if (raw.tags !== undefined) {
     if (!Array.isArray(raw.tags) || !raw.tags.every((t) => typeof t === "string")) {
       throw new ConfigError(
-        t("cfg_tags", { file: reposYmlPath, where: `repos[${index}].tags` }),
+        t("cfg_tags", safeVars({ file: reposYmlPath, where: `repos[${index}].tags` })),
         "entry_invalid",
         index,
       );
@@ -567,7 +593,7 @@ function resolveRepoEntry(
   if (raw.custom !== undefined) {
     if (!isPlainObject(raw.custom)) {
       throw new ConfigError(
-        t("cfg_must_be_object", { file: reposYmlPath, where: `repos[${index}].custom` }),
+        t("cfg_must_be_object", safeVars({ file: reposYmlPath, where: `repos[${index}].custom` })),
         "entry_invalid",
         index,
       );
@@ -577,7 +603,7 @@ function resolveRepoEntry(
     const customJson = JSON.stringify(raw.custom);
     if (customJson.length > 64_000) {
       throw new ConfigError(
-        t("cfg_custom_too_large", { file: reposYmlPath, where: `repos[${index}].custom`, got: customJson.length }),
+        t("cfg_custom_too_large", safeVars({ file: reposYmlPath, where: `repos[${index}].custom`, got: customJson.length })),
         "custom_too_large",
         index,
       );
@@ -633,7 +659,7 @@ export function loadConfig(opts: LoadConfigOptions = {}): CcsConfig {
     source = readFileSync(paths.reposYml, "utf-8");
   } catch (err) {
     throw new ConfigError(
-      t("cfg_unreadable", { file: paths.reposYml, reason: (err as Error).message }),
+      t("cfg_unreadable", safeVars({ file: paths.reposYml, reason: (err as Error).message })),
       "config_not_readable",
     );
   }
@@ -664,7 +690,7 @@ export function readConfig(): ReadConfigResult {
     source = readFileSync(paths.reposYml, "utf-8");
   } catch (err) {
     throw new ConfigError(
-      t("cfg_unreadable", { file: paths.reposYml, reason: (err as Error).message }),
+      t("cfg_unreadable", safeVars({ file: paths.reposYml, reason: (err as Error).message })),
       "config_not_readable",
     );
   }
@@ -693,14 +719,14 @@ export function parseConfigSource(
     parsed = yamlWarnings ? parseYaml(source) : parseYaml(source, { logLevel: "error" });
   } catch (err) {
     throw new ConfigError(
-      t("cfg_yaml_error", { file: paths.reposYml, reason: (err as Error).message }),
+      t("cfg_yaml_error", safeVars({ file: paths.reposYml, reason: (err as Error).message })),
       "yaml_parse_error",
     );
   }
 
   if (!isPlainObject(parsed)) {
     throw new ConfigError(
-      t("cfg_top_not_object", { file: paths.reposYml }),
+      t("cfg_top_not_object", safeVars({ file: paths.reposYml })),
       "not_a_mapping",
     );
   }
@@ -712,7 +738,7 @@ export function parseConfigSource(
     parsed.repos.forEach((entry, i) => {
       if (containsItself(entry)) {
         throw new ConfigError(
-          t("cfg_self_reference", { file: paths.reposYml, where: `repos[${i}]` }),
+          t("cfg_self_reference", safeVars({ file: paths.reposYml, where: `repos[${i}]` })),
           "entry_invalid",
           i,
         );
@@ -721,7 +747,7 @@ export function parseConfigSource(
   }
   if (containsItself(parsed)) {
     throw new ConfigError(
-      t("cfg_self_reference_file", { file: paths.reposYml }),
+      t("cfg_self_reference_file", safeVars({ file: paths.reposYml })),
       "yaml_parse_error",
     );
   }
@@ -731,7 +757,7 @@ export function parseConfigSource(
   // version
   if (parsed.version !== 1) {
     throw new ConfigError(
-      t("cfg_version", { file: paths.reposYml, got: String(parsed.version) }),
+      t("cfg_version", safeVars({ file: paths.reposYml, got: String(parsed.version) })),
       "unsupported_version",
     );
   }
@@ -755,7 +781,7 @@ export function parseConfigSource(
   if (goneKeys.length > 0) {
     sink({
       code: "groups_gone",
-      message: t("cfg_groups_gone", { keys: goneKeys.join(" / ") }),
+      message: t("cfg_groups_gone", safeVars({ keys: goneKeys.join(" / ") })),
     });
   }
 
@@ -769,7 +795,7 @@ export function parseConfigSource(
   if (parsed.defaults !== undefined) {
     if (!isPlainObject(parsed.defaults)) {
       throw new ConfigError(
-        t("cfg_must_be_object", { file: paths.reposYml, where: "defaults" }),
+        t("cfg_must_be_object", safeVars({ file: paths.reposYml, where: "defaults" })),
         "defaults_invalid",
       );
     }
@@ -777,7 +803,7 @@ export function parseConfigSource(
     if (defaults.command !== undefined) {
       if (typeof defaults.command !== "string") {
         throw new ConfigError(
-          t("cfg_must_be_string", { file: paths.reposYml, where: "defaults.command" }),
+          t("cfg_must_be_string", safeVars({ file: paths.reposYml, where: "defaults.command" })),
           "defaults_invalid",
         );
       }
@@ -790,7 +816,7 @@ export function parseConfigSource(
     if (defaults.ui !== undefined && defaults.ui !== null && defaults.ui !== "simple") {
       if (defaults.ui !== "classic") {
         throw new ConfigError(
-          t("cfg_ui_value", { file: paths.reposYml, got: JSON.stringify(defaults.ui) }),
+          t("cfg_ui_value", safeVars({ file: paths.reposYml, got: JSON.stringify(defaults.ui) })),
           "defaults_invalid",
         );
       }
@@ -803,7 +829,7 @@ export function parseConfigSource(
     if (defaults.terminal !== undefined && defaults.terminal !== null) {
       if (!isTerminalApp(defaults.terminal)) {
         throw new ConfigError(
-          t("cfg_one_of", { file: paths.reposYml, where: "defaults.terminal", allowed: TERMINAL_APPS.join(" / "), got: JSON.stringify(defaults.terminal) }),
+          t("cfg_one_of", safeVars({ file: paths.reposYml, where: "defaults.terminal", allowed: TERMINAL_APPS.join(" / "), got: JSON.stringify(defaults.terminal) })),
           "defaults_invalid",
         );
       }
@@ -819,9 +845,9 @@ export function parseConfigSource(
       } else {
         sink({
           code: "language_unknown",
-          message: t("cfg_language_unknown", {
+          message: t("cfg_language_unknown", safeVars({
             got: String(JSON.stringify(defaults.language)).slice(0, 40),
-          }),
+          })),
         });
       }
     }
@@ -830,7 +856,7 @@ export function parseConfigSource(
     if (defaults.update_check !== undefined && defaults.update_check !== null) {
       if (typeof defaults.update_check !== "boolean") {
         throw new ConfigError(
-          t("cfg_must_be_bool", { file: paths.reposYml, where: "defaults.update_check", got: JSON.stringify(defaults.update_check) }),
+          t("cfg_must_be_bool", safeVars({ file: paths.reposYml, where: "defaults.update_check", got: JSON.stringify(defaults.update_check) })),
           "defaults_invalid",
         );
       }
@@ -841,7 +867,7 @@ export function parseConfigSource(
     if (defaults.action_row !== undefined && defaults.action_row !== null) {
       if (typeof defaults.action_row !== "boolean") {
         throw new ConfigError(
-          t("cfg_must_be_bool", { file: paths.reposYml, where: "defaults.action_row", got: JSON.stringify(defaults.action_row) }),
+          t("cfg_must_be_bool", safeVars({ file: paths.reposYml, where: "defaults.action_row", got: JSON.stringify(defaults.action_row) })),
           "defaults_invalid",
         );
       }
@@ -858,7 +884,7 @@ export function parseConfigSource(
         !defaults.hide_sessions_under.every((d) => typeof d === "string" && d !== "")
       ) {
         throw new ConfigError(
-          t("cfg_hide_sessions_under", { file: paths.reposYml }),
+          t("cfg_hide_sessions_under", safeVars({ file: paths.reposYml })),
           "defaults_invalid",
         );
       }
@@ -866,13 +892,13 @@ export function parseConfigSource(
         const dir = resolve(expandPath(written));
         if (!isUnderHome(dir)) {
           throw new ConfigError(
-            t("cfg_outside_home", { file: paths.reposYml, where: "defaults.hide_sessions_under", path: written }),
+            t("cfg_outside_home", safeVars({ file: paths.reposYml, where: "defaults.hide_sessions_under", path: written })),
             "path_outside_home",
           );
         }
         if (SHELL_METACHARS.test(dir)) {
           throw new ConfigError(
-            t("cfg_metachars", { file: paths.reposYml, where: "defaults.hide_sessions_under", got: JSON.stringify(written) }),
+            t("cfg_metachars", safeVars({ file: paths.reposYml, where: "defaults.hide_sessions_under", got: JSON.stringify(written) })),
             "path_unsafe",
           );
         }
@@ -890,7 +916,7 @@ export function parseConfigSource(
   // repo currently inherits it. resolveRepoEntry re-checks as defense in depth.
   if (SHELL_METACHARS.test(resolvedDefaultsCommand)) {
     throw new ConfigError(
-      t("cfg_metachars", { file: paths.reposYml, where: "defaults.command / CCS_CMD / CCR_CMD", got: JSON.stringify(resolvedDefaultsCommand) }),
+      t("cfg_metachars", safeVars({ file: paths.reposYml, where: "defaults.command / CCS_CMD / CCR_CMD", got: JSON.stringify(resolvedDefaultsCommand) })),
       "command_unsafe",
     );
   }
@@ -898,7 +924,7 @@ export function parseConfigSource(
   // repos
   if (!Array.isArray(parsed.repos) || parsed.repos.length === 0) {
     throw new ConfigError(
-      t("cfg_repos_empty", { file: paths.reposYml }),
+      t("cfg_repos_empty", safeVars({ file: paths.reposYml })),
       "repos_empty",
     );
   }
@@ -927,7 +953,7 @@ export function parseConfigSource(
   }
   if (dupes.length > 0) {
     throw new ConfigError(
-      t("cfg_duplicate_name", { file: paths.reposYml, names: dupes.join("; ") }),
+      t("cfg_duplicate_name", safeVars({ file: paths.reposYml, names: dupes.join("; ") })),
       "duplicate_name",
       firstDupeIndex,
     );

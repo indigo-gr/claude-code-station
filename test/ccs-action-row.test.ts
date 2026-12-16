@@ -22,9 +22,10 @@
 
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, writeFile, readFile, stat } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, readFile, stat, chmod, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -86,10 +87,14 @@ const CTRL_U = "\u0015";
 const CTRL_Y = "\u0019";
 const CTRL_I = "\t";
 const CTRL_D = "\u0004";
+/** The start of list_no_repo_delete (ja): Ctrl-D on a project row. */
+const NO_DELETE = "プロジェクトは一覧から消せません";
 
 interface Sandbox {
   root: string;
   home: string;
+  /** TMPDIR for the run: ccs's own temporary files land here and nowhere else. */
+  tmp: string;
   stubBin: string;
   yml: string;
   claudeLog: string;
@@ -105,6 +110,8 @@ interface SandboxOpts {
   actionRow?: string;
   /** More lines under defaults:, as written (e.g. "  update_check: False"). */
   extraDefaults?: string[];
+  /** SHELL for the run (fzf starts a binding's command with it). */
+  shell?: string;
   /** CCS_LANG (unset when undefined). */
   ccsLang?: Lang;
   extraRepos?: number;
@@ -123,6 +130,8 @@ async function makeSandbox(o: SandboxOpts = {}): Promise<Sandbox> {
   for (const d of ["studio/app", "studio/web", "notes", ".config/ccs", ".claude/projects/p1", ...extra]) {
     await mkdir(join(home, d), { recursive: true });
   }
+  const tmp = join(root, "tmp");
+  await mkdir(tmp, { recursive: true });
   await mkdir(stubBin, { recursive: true });
   await writeFile(
     join(stubBin, "claude"),
@@ -172,6 +181,7 @@ ${extra.map((n) => `  - name: ${n}\n    path: ~/${n}\n`).join("")}`,
     HOME: home,
     XDG_CONFIG_HOME: join(home, ".config"),
     XDG_CACHE_HOME: join(home, ".cache"),
+    TMPDIR: tmp,
     TERM: "xterm-256color",
     LANG: "en_US.UTF-8",
     CCS_NO_UPDATE_CHECK: "1",
@@ -181,7 +191,8 @@ ${extra.map((n) => `  - name: ${n}\n    path: ~/${n}\n`).join("")}`,
     delete env[k];
   }
   if (o.ccsLang) env.CCS_LANG = o.ccsLang;
-  return { root, home, stubBin, yml, claudeLog, claudeEnv, env, cleanup: () => rm(root, { recursive: true, force: true }) };
+  if (o.shell) env.SHELL = o.shell;
+  return { root, home, tmp, stubBin, yml, claudeLog, claudeEnv, env, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 
 type Step =
@@ -325,13 +336,24 @@ describe("the action row (pty)", PTY, () => {
         { send: CTRL_I },
         { settle: 1.0 },
         { snap: "copied_id" },
+        // Ctrl-D on a project says so and waits for a key: the line has to be
+        // on the screen before anything is sent, or the key would be read by
+        // the list and the notice snapped before it was ever drawn.
         { send: CTRL_D },
+        { wait: NO_DELETE, timeout: 10 },
+        { snap: "no_delete_said" },
+        { send: " " },
+        { wait: WORDS.ja.guide, timeout: 10 },
         { settle: 1.0 },
         { snap: "no_delete" },
         { send: ESC },
         { exit: 15 },
       ]);
       assert.equal(r.error, null, r.tail.join("\n"));
+      assert.ok(
+        text(r.snaps.no_delete_said).includes(NO_DELETE),
+        `the line is on the screen while the key is waited for\n${text(r.snaps.no_delete_said)}`,
+      );
       for (const name of ["heading", "empty", "copied", "copied_id", "no_delete"]) {
         assertRow(r.snaps[name], name);
         assert.deepEqual(r.frames[name], [], `${name}\n${text(r.snaps[name])}`);
@@ -341,6 +363,49 @@ describe("the action row (pty)", PTY, () => {
       await sb.cleanup();
     }
   });
+
+  // fzf runs a binding's command through $SHELL -c, so the key wait after the
+  // Ctrl-D line has to mean the same thing in every login shell: zsh's `read`
+  // has no -n (it takes -k) and would return at once, taking the line off the
+  // screen before it could be read. Both shells, when they are there — the
+  // zsh case is skipped on a machine without it, which is why these live here
+  // and not in ccs-tty.test.ts (a skip there fails CI).
+  for (const shell of ["/bin/bash", "/bin/zsh"] as const) {
+    const missing = existsSync(shell) ? undefined : `${shell} is not on this machine`;
+    test(`Ctrl-D on a project: the line waits for a key with SHELL=${shell}`, { skip: missing }, async () => {
+      const sb = await makeSandbox({ language: "ja", shell });
+      try {
+        const r = await runTty(sb, [120, 36], [
+          ...open("ja"),
+          { send: CTRL_D },
+          { wait: NO_DELETE, timeout: 10 },
+          // A second on the screen with nothing sent: a wait, not a flash.
+          { settle: 1.0 },
+          { snap: "said" },
+          { send: " " },
+          { wait: WORDS.ja.guide, timeout: 10 },
+          { settle: 1.0 },
+          { snap: "back" },
+          { send: ESC },
+          { exit: 15 },
+        ]);
+        assert.equal(r.error, null, r.tail.join("\n"));
+        assert.ok(
+          text(r.snaps.said).includes(NO_DELETE),
+          `${shell}: the line is gone before a key was sent\n${text(r.snaps.said)}`,
+        );
+        // Back on the list: the row and the frame as they were.
+        assertRow(r.snaps.back, `back (${shell})`);
+        assert.deepEqual(r.frames.back, [], `${shell}\n${text(r.snaps.back)}`);
+        assert.ok(
+          !text(r.snaps.back).includes(NO_DELETE),
+          `${shell}: the line is still on the list\n${text(r.snaps.back)}`,
+        );
+      } finally {
+        await sb.cleanup();
+      }
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -448,6 +513,8 @@ const TOGGLE_WORD = {
   ja: { "defaults.update_check": "更新の確認", "defaults.action_row": "操作の行" },
   en: { "defaults.update_check": "Updates", "defaults.action_row": "Top row" },
 } as const;
+/** list_action_toggle_failed: the line a save that failed flashes. */
+const SAVE_FAILED = { ja: "保存できません: ccs config get", en: "Not saved: see ccs config get" } as const;
 const SETTINGS_TOGGLE = ((key: "defaults.update_check" | "defaults.action_row", lang: Lang): Step[] => [
   { click: TOGGLE_WORD[lang][key], row: ": ON" },
   { wait: `${TOGGLE_WORD[lang][key]}: OFF`, timeout: 10 },
@@ -488,6 +555,81 @@ describe("switching on/off settings on the F2 page (pty)", PTY, () => {
       }
     });
   }
+
+  // A save that fails must not look like one that worked: the page used to
+  // be drawn again with the old value and nothing was said.
+  test("a switch that could not be saved says so, and the page keeps the old value", async () => {
+    assert.ok(SETTINGS_TOGGLE, "the steps that switch a setting on the page are not written yet");
+    const sb = await makeSandbox({ language: "ja" });
+    const cfgDir = join(sb.home, ".config", "ccs");
+    try {
+      // The first-run setup first (it writes README.md into this folder):
+      // with the folder already closed, ccs could not even open the list.
+      assert.equal(ccs(sb, ["init"]).code, 0, "the settings folder is set up");
+      const before = await readFile(sb.yml, "utf-8");
+      // `config set` writes a new file and renames it into place, so a folder
+      // it cannot write in is a save that fails with repos.yml untouched.
+      await chmod(cfgDir, 0o500);
+      const toggle = TOGGLE_WORD.ja["defaults.update_check"];
+      const r = await runTty(sb, [120, 36], [
+        ...open("ja"),
+        { send: F2 },
+        { wait: `${toggle}: ON`, timeout: 10 },
+        { settle: 0.8 },
+        { snap: "on" },
+        { click: toggle, row: ": ON" },
+        { wait: SAVE_FAILED.ja, timeout: 10 },
+        { settle: 1.0 },
+        { snap: "failed" },
+        // The notice takes the whole guide line, switches included, so the
+        // page is closed and opened again to see where the switch stands.
+        { send: F2 },
+        { wait: WORDS.ja.guide, timeout: 10 },
+        { send: F2 },
+        { wait: `${toggle}: `, timeout: 10 },
+        { settle: 0.8 },
+        { snap: "again" },
+        { send: ESC },
+        { exit: 15 },
+      ]);
+      assert.equal(r.error, null, r.tail.join("\n"));
+      const screen = text(r.snaps.failed);
+      assert.ok(screen.includes(SAVE_FAILED.ja), `the notice is not on the guide line\n${screen}`);
+      assert.ok(
+        text(r.snaps.again).includes(`${toggle}: ON`),
+        `the switch moved although nothing was saved\n${text(r.snaps.again)}`,
+      );
+      await chmod(cfgDir, 0o700);
+      assert.equal(await readFile(sb.yml, "utf-8"), before, "repos.yml is as it was");
+    } finally {
+      await chmod(cfgDir, 0o700).catch(() => {});
+      await sb.cleanup();
+    }
+  });
+
+  test("a switch that saves says nothing of the kind", async () => {
+    assert.ok(SETTINGS_TOGGLE, "the steps that switch a setting on the page are not written yet");
+    const sb = await makeSandbox({ language: "ja" });
+    try {
+      const r = await runTty(sb, [120, 36], [
+        ...open("ja"),
+        { send: F2 },
+        { wait: "  設定  ", timeout: 10 },
+        { settle: 0.8 },
+        ...SETTINGS_TOGGLE("defaults.update_check", "ja"),
+        { settle: 1.5 },
+        { snap: "off" },
+        { send: ESC },
+        { exit: 15 },
+      ]);
+      assert.equal(r.error, null, r.tail.join("\n"));
+      const screen = text(r.snaps.off);
+      assert.ok(!screen.includes(SAVE_FAILED.ja), `a saved switch said it could not be saved\n${screen}`);
+      assert.match(await readFile(sb.yml, "utf-8"), /^\s*update_check:\s*false\s*$/m);
+    } finally {
+      await sb.cleanup();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -540,6 +682,37 @@ describe("F3 switches the language (pty)", PTY, () => {
       const after = await readFile(sb.yml, "utf-8");
       assert.equal(await readLang(sb), "en");
       assert.equal(after.replace(/language: en/, "language: ja"), before, `only the language line changed\n${after}`);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  // The switch replaces the shell with a new ccs (exec), so the EXIT trap
+  // that takes the refresh's temporary files away never runs: they have to be
+  // taken away before the restart. TMPDIR is this sandbox's own folder, so
+  // what is left there is ccs's and nobody else's.
+  test("the switch leaves no temporary files of the refresh behind", async () => {
+    const sb = await makeSandbox({ language: "ja" });
+    try {
+      // A cache first (`sessions` scans and writes it), so the run below
+      // lists from it and refreshes behind the list — the path that makes
+      // the result file.
+      assert.equal(ccs(sb, ["sessions", "--json"]).code, 0, "a cache to start from");
+      assert.ok(await stat(join(sb.home, ".cache", "ccs", "state.db")).then((s) => s.size > 0, () => false), "the cache is there");
+      const r = await runTty(sb, [120, 36], [
+        ...open("ja"),
+        { send: F3 },
+        { wait: "  Pick  ", timeout: 30 },
+        { settle: 1.5 },
+        { send: ESC },
+        { exit: 15 },
+      ]);
+      assert.equal(r.error, null, r.tail.join("\n"));
+      assert.equal(await readLang(sb), "en");
+      const left = (await readdir(sb.tmp)).filter((n) =>
+        /^(ccs-scan-rc|ccs-scan-err|ccs-list-err)\./.test(n),
+      );
+      assert.deepEqual(left, [], `left in TMPDIR after the switch: ${left.join(", ")}`);
     } finally {
       await sb.cleanup();
     }

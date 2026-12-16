@@ -23,6 +23,9 @@ SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/ccs-i18n.sh"
 cur=${CCS_LANG_RESOLVED:-en}
 ccs_lang_use "$cur"
+# The settings file, named once: every branch below reads or writes the same
+# one, and the launcher resolves it the same way.
+REPOS_YML="${XDG_CONFIG_HOME:-$HOME/.config}/ccs/repos.yml"
 
 flash() { # flash TEXT — on the guide line after "Enter: open"; the row stays
   # The header keeps its height: a third line leaves bits of the frame behind.
@@ -36,7 +39,7 @@ flash() { # flash TEXT — on the guide line after "Enter: open"; the row stays
 # the page opens at once). Only an unquoted false is false, as the TS loader
 # takes them; anything else reads as the default, true.
 cfg_read() {
-  local f="${XDG_CONFIG_HOME:-$HOME/.config}/ccs/repos.yml" line in=0
+  local f="$REPOS_YML" line in=0
   local re='^[[:space:]]+(update_check|action_row):[[:space:]]*(true|True|TRUE|false|False|FALSE)[[:space:]]*(#.*)?$'
   V_UPDATE=true V_ROW=true
   [[ -f "$f" && -r "$f" ]] || return 0
@@ -84,6 +87,34 @@ show_settings() { # the page and the switches
     "$SCRIPT_DIR" "$label" "${CCS_ACT_HDR_TOP:-}" "$T_TEXT"
 }
 guide_back() { printf '+change-header(%s%s)' "${CCS_ACT_HDR_TOP:-}" "${CCS_ACT_GUIDE:-}"; }
+# A click on the switches' line of the settings page: the switch under that
+# column is flipped and saved, and the page is drawn again with the new
+# value. A save that failed says so on the guide line and changes nothing
+# (the same answer the language switch gives). A column on no switch does
+# nothing. Needs the settings page to be the one shown.
+toggle_click() { # toggle_click COLUMN
+  local c=$1 r lo rest hi key v msg
+  cfg_read
+  toggles
+  for r in $T_RANGES; do
+    lo=${r%%-*} rest=${r#*-}
+    hi=${rest%%:*} key=${rest#*:}
+    (( c >= lo && c <= hi )) || continue
+    if [[ $key == update_check ]]; then v=$V_UPDATE; else v=$V_ROW; fi
+    if [[ $v == true ]]; then v=false; else v=true; fi
+    # No repos.yml yet: `ccs init` writes the template first (config set
+    # never creates the file — its machine answer stays config_missing).
+    [[ -e "$REPOS_YML" ]] || bash "${SCRIPT_DIR}/ccs" init </dev/null >/dev/null 2>&1
+    if bash "${SCRIPT_DIR}/ccs" config set "defaults.$key" "$v" </dev/null >/dev/null 2>&1; then
+      show_settings
+    else
+      tx msg list_action_toggle_failed
+      flash "$msg"
+    fi
+    return 0
+  done
+  return 0
+}
 
 case "${1:-}" in
   click)
@@ -95,33 +126,18 @@ case "${1:-}" in
     # The switches' line, while the settings page is shown.
     tx S_LABEL list_action_settings_label
     if [[ "${FZF_CLICK_HEADER_LINE:-}" == "$(toggles_line)" && "${FZF_PREVIEW_LABEL:-}" == "$S_LABEL" ]]; then
-      cfg_read
-      toggles
-      for r in $T_RANGES; do
-        lo=${r%%-*} rest=${r#*-}
-        hi=${rest%%:*} key=${rest#*:}
-        if (( c >= lo && c <= hi )); then
-          if [[ $key == update_check ]]; then v=$V_UPDATE; else v=$V_ROW; fi
-          if [[ $v == true ]]; then v=false; else v=true; fi
-          f="${XDG_CONFIG_HOME:-$HOME/.config}/ccs/repos.yml"
-          [[ -e "$f" ]] || bash "${SCRIPT_DIR}/ccs" init </dev/null >/dev/null 2>&1
-          bash "${SCRIPT_DIR}/ccs" config set "defaults.$key" "$v" </dev/null >/dev/null 2>&1
-          show_settings
-          exit 0
-        fi
-      done
+      toggle_click "$c"
       exit 0
     fi
     [[ -n "${CCS_ACT_HDR_TOP:-}" && "${FZF_CLICK_HEADER_LINE:-}" == 1 ]] || exit 0
     for r in ${CCS_ACT_RANGES:-}; do
       lo=${r%%-*} rest=${r#*-}
       hi=${rest%%:*} act=${rest#*:}
-      if (( c >= lo && c <= hi )); then
-        case $act in
-          settings|help) exec bash "${BASH_SOURCE[0]}" "$act" ;;
-          en|ja|next)    exec bash "${BASH_SOURCE[0]}" lang "$act" "${2:-}" ;;
-        esac
-      fi
+      (( c >= lo && c <= hi )) || continue
+      case $act in
+        settings|help) exec bash "${BASH_SOURCE[0]}" "$act" ;;
+        en|ja|next)    exec bash "${BASH_SOURCE[0]}" lang "$act" "${2:-}" ;;
+      esac
     done
     ;;
   help|settings)
@@ -154,7 +170,7 @@ case "${1:-}" in
     [[ $want != "$cur" ]] || exit 0
     # No repos.yml yet: `ccs init` writes the template first (config set
     # never creates the file — its machine answer stays config_missing).
-    if [[ ! -e "${XDG_CONFIG_HOME:-$HOME/.config}/ccs/repos.yml" ]]; then
+    if [[ ! -e "$REPOS_YML" ]]; then
       bash "${SCRIPT_DIR}/ccs" init </dev/null >/dev/null 2>&1
     fi
     if bash "${SCRIPT_DIR}/ccs" config set defaults.language "$want" </dev/null >/dev/null 2>&1; then
@@ -188,7 +204,7 @@ case "${1:-}" in
     exec bash "${SCRIPT_DIR}/ccs-tsx.sh" "${CCS_ACT_LIST_MOD:-${SCRIPT_DIR}/ccs-list.ts}" ${CCS_ACT_LIST_ARGS:-}
     ;;
   settings-text)
-    file="${XDG_CONFIG_HOME:-$HOME/.config}/ccs/repos.yml"
+    file="$REPOS_YML"
     [[ "$file" == "$HOME"/* ]] && file="~${file#"$HOME"}"
     tx title list_settings_title
     tx k_lang list_settings_language

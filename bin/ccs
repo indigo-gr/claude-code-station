@@ -1127,11 +1127,15 @@ fi
 
 # ctrl-d: delete session (resume only). Repo (new) rows cannot be deleted
 # from ccs — repos.yml is the source of truth; edit it directly to remove.
+# The line that says so waits for a key, and the wait goes through `bash -c`:
+# fzf runs the binding with $SHELL -c, and `read -n1` is not the same word
+# everywhere (zsh takes -k, not -n, and ends the wait at once), so the notice
+# would flash by for anyone whose login shell is not bash.
 DELETE_BIND=(--bind "ctrl-d:execute(
   kk={4};
   case \"\$kk\" in
     resume:*)      bash '${CCS_DELETE}' \"\${kk#resume:}\" ;;
-    new:*)         echo '${MSG_NO_REPO_DELETE}'; read -r -n1 _ ;;
+    new:*)         bash -c 'echo \"\$1\"; read -r -n1 _' _ '${MSG_NO_REPO_DELETE}' ;;
   esac
 )+reload(bash '${CCS_TSX_SH}' '${CCS_LIST}'${LIST_ARGS_STR})")
 
@@ -1410,8 +1414,14 @@ fi
 # next pick does not run inside this $( ).
 if (( FZF_RC == 0 )) && [[ "$SELECTED" == $'\x1f'ccs-restart$'\t'* ]]; then
   export CCS_RESTART_QUERY="${SELECTED#*$'\t'}"
-  # exec takes the place of this shell, so the EXIT trap never runs: the
-  # socket's folder (the next start makes its own) goes here instead.
+  # exec takes the place of this shell, so the EXIT trap never runs:
+  # everything it would have taken away goes here instead (the next start
+  # makes its own). The scan behind the list may still be writing: its
+  # stderr file stays open on the file it already has, and it writes its
+  # result only while the result file is there, so taking these away now
+  # neither stops it nor leaves anything new behind.
+  rm -f ${SCAN_ERR_FILE:+"$SCAN_ERR_FILE"} ${LIST_ERR_FILE:+"$LIST_ERR_FILE"} \
+    ${BG_SCAN_RC_FILE:+"$BG_SCAN_RC_FILE" "$BG_SCAN_RC_FILE.reloaded"}
   rm -rf ${BG_SOCK_DIR:+"$BG_SOCK_DIR"}
   exec bash "${SCRIPT_DIR}/ccs" "${RESTART_ARGS[@]+"${RESTART_ARGS[@]}"}"
 fi

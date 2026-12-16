@@ -13,6 +13,7 @@ import Database from "better-sqlite3";
 import { mkdirSync, chmodSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { t } from "./ccs-i18n.ts";
+import { linesForTerminal, textForTerminal } from "./ccs-sanitize.ts";
 
 export const CURRENT_SCHEMA_VERSION = 7;
 
@@ -256,7 +257,7 @@ export function migrate(db: Database.Database): void {
           m.version,
         );
       })();
-      process.stderr.write(`${t("db_migrated", { version: m.version })}\n`);
+      process.stderr.write(`${linesForTerminal(t("db_migrated", { version: m.version }))}\n`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`[ccs-db] migration v${m.version} failed: ${msg}`);
@@ -320,8 +321,9 @@ export function openDb(
       try {
         chmodSync(p, 0o600);
       } catch {
+        // The cache's path comes from the environment ($XDG_CACHE_HOME, $HOME).
         process.stderr.write(
-          `${t("db_chmod_failed", { file: p })}\n`,
+          `${t("db_chmod_failed", { file: textForTerminal(p) })}\n`,
         );
       }
     }

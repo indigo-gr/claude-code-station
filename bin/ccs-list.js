@@ -24,7 +24,7 @@
 import { homedir } from "node:os";
 import { openDb, getMeta, reposAddedColumns } from "./ccs-db.js";
 import { getPaths } from "./ccs-config.js";
-import { SHELL_METACHARS } from "./ccs-sanitize.js";
+import { linesForTerminal, SHELL_METACHARS } from "./ccs-sanitize.js";
 import { sessionGate, sessionShown, truncate, formatFriendlyTime, repoDisplayName, findParentRepo, displayWidth, padDisplay, tildePath, } from "./ccs-utils.js";
 import { pathToFileURL } from "node:url";
 import { t } from "./ccs-i18n.js";
@@ -320,7 +320,7 @@ function main() {
             process.stderr.write(`${t("list_no_cache")}\n`);
         }
         else {
-            process.stderr.write(`[ccs-list] fatal: ${msg}\n`);
+            process.stderr.write(`[ccs-list] fatal: ${linesForTerminal(msg)}\n`);
         }
         return 1;
     }

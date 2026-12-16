@@ -767,10 +767,14 @@ describe("bin/ccs the list's look (stub fzf)", () => {
   test("repos.yml defaults.ui: simple or empty says nothing and opens the list", async () => {
     const sb = await makePickSandbox();
     try {
+      // The same wait as in the classic test below: without it the pick can
+      // happen before the scan ends, and "says nothing" would also hold for
+      // a scan that never got to say anything.
+      const labelFile = join(sb.root, "fzf-label.txt");
       for (const line of ["ui: simple", "ui:", "ui: null", null]) {
         await writeReposYml(sb, line);
         await rm(sb.claudeLog, { force: true });
-        const res = runSimple(sb, "new:Studio-web", []);
+        const res = runSimple(sb, "new:Studio-web", [], { env: { FAKE_FZF_LABEL: labelFile } });
         assert.equal(res.code, 0, `${line}: ${res.stderr}`);
         assert.equal(res.stderr, "", `${line}: a clean scan says nothing`);
         assert.ok(isSimpleArgs(await fzfArgs(sb)), String(line));
@@ -785,7 +789,14 @@ describe("bin/ccs the list's look (stub fzf)", () => {
     const sb = await makePickSandbox();
     try {
       await writeReposYml(sb, "ui: classic");
-      const res = runSimple(sb, "new:Studio-web", []);
+      // The warning comes from the scan behind the list, and ccs prints it
+      // only when the scan has ended before the pick — a pick made first
+      // goes on without it, which is ccs's own behaviour and stays. The stub
+      // fzf's label path waits for the scan the way a real fzf does (the
+      // socket here, the load event in the older-fzf test below), so the
+      // pick never wins the race and the notice is always there to check.
+      const labelFile = join(sb.root, "fzf-label.txt");
+      const res = runSimple(sb, "new:Studio-web", [], { env: { FAKE_FZF_LABEL: labelFile } });
       assert.equal(res.code, 0, res.stderr);
       const warned = res.stderr.split("\n").filter((l) => l.includes("defaults.ui"));
       assert.deepEqual(warned, [`    ${CLASSIC_DROPPED}`], res.stderr);

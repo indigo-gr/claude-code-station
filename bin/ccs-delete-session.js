@@ -14,6 +14,7 @@ import { existsSync } from "node:fs";
 import { getPaths } from "./ccs-config.js";
 import { openDb, deleteSession } from "./ccs-db.js";
 import { UUID_RE } from "./ccs-utils.js";
+import { linesForTerminal } from "./ccs-sanitize.js";
 function main() {
     const uuid = process.argv[2] ?? "";
     if (!UUID_RE.test(uuid)) {
@@ -36,7 +37,7 @@ function main() {
         return 0;
     }
     catch (err) {
-        process.stderr.write(`[ccs-delete-session] ${err instanceof Error ? err.message : String(err)}\n`);
+        process.stderr.write(`[ccs-delete-session] ${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`);
         return 1;
     }
 }

@@ -21,7 +21,7 @@ import {
   truncate as ftruncate,
   utimes,
 } from "node:fs/promises";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -776,21 +776,84 @@ describe("scan() — advisory lock", () => {
     try {
       const { scan } = await freshScan();
 
-      // Fresh lock (another scan "in progress") → skip, nothing scanned.
-      await writeFile(lockPath, "99999 held\n");
+      // Fresh lock whose holder is running (another scan really in progress)
+      // → skip, nothing scanned. The pid has to be a live one: a lock naming
+      // a process that has gone is taken over at once, whatever its age.
+      await writeFile(lockPath, `${process.pid} held\n`);
       const held = await scan({ force: true, scanSessions: true });
       assert.equal(held.lockSkipped, true);
       assert.equal(held.reposScanned, 0);
 
-      // Stale lock (crashed scan >5min ago) → taken over, scan proceeds,
+      // Stale lock (a scan that hung >5min ago) → taken over, scan proceeds,
       // and the lock is released afterwards.
       const oldSec = (Date.now() - 10 * 60 * 1000) / 1000;
       await utimes(lockPath, oldSec, oldSec);
       const taken = await scan({ force: true, scanSessions: true });
       assert.equal(taken.lockSkipped ?? false, false);
       assert.equal(taken.reposScanned, 1);
-      const { existsSync } = await import("node:fs");
       assert.equal(existsSync(lockPath), false, "lock must be released");
+    } finally {
+      restore();
+      await sb.cleanup();
+    }
+  });
+
+  // What the lock's first line says decides whether a fresh lock is honoured:
+  // a scan that died with its terminal cannot remove its own lock, and making
+  // every refresh in the next 5 minutes skip left the list visibly old.
+  test("a fresh lock is honoured by what its holder is: gone → take over, anything else → skip", async () => {
+    const sb = await makeScanSandbox();
+    const repoDir = join(sb.home, "holder-repo");
+    await mkdir(repoDir, { recursive: true });
+    await writeFile(
+      sb.reposYml,
+      `version: 1\nrepos:\n  - name: holder\n    path: ${repoDir}\n`,
+    );
+    const cacheCcs = join(sb.xdgCache, "ccs");
+    await mkdir(cacheCcs, { recursive: true });
+    const lockPath = join(cacheCcs, "scan.lock");
+    const restore = applyEnv({
+      HOME: sb.home,
+      XDG_CONFIG_HOME: sb.xdgConfig,
+      XDG_CACHE_HOME: sb.xdgCache,
+    });
+    try {
+      const { scan } = await freshScan();
+      // A pid that is certainly gone: a child that has already been started,
+      // ended and reaped. (The number can later be handed to some other
+      // process, which is why a lock is only ever taken over, never trusted.)
+      const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+      assert.ok(gone && gone > 0, "could not get a finished child's pid");
+      const stamp = new Date().toISOString();
+      const cases: Array<{ what: string; body: string; oldMs?: number; skip: boolean }> = [
+        { what: "the holder has gone", body: `${gone} ${stamp}\n`, skip: false },
+        { what: "the holder is running", body: `${process.pid} ${stamp}\n`, skip: true },
+        { what: "nothing written yet", body: "", skip: true },
+        { what: "no pid on the line", body: `held ${stamp}\n`, skip: true },
+        { what: "pid 0", body: `0 ${stamp}\n`, skip: true },
+        { what: "a negative pid", body: `-1 ${stamp}\n`, skip: true },
+        { what: "a pid too large to be one", body: `99999999999999999999 ${stamp}\n`, skip: true },
+        // Older than LOCK_STALE_MS: taken over even while its holder runs,
+        // because a scan takes seconds, so 5 minutes means it is stuck.
+        { what: "older than 5 min, holder running", body: `${process.pid} ${stamp}\n`, oldMs: 10 * 60 * 1000, skip: false },
+      ];
+      for (const c of cases) {
+        await writeFile(lockPath, c.body);
+        if (c.oldMs) {
+          const sec = (Date.now() - c.oldMs) / 1000;
+          await utimes(lockPath, sec, sec);
+        }
+        const res = await scan({ force: true, scanSessions: false });
+        assert.equal(res.lockSkipped ?? false, c.skip, c.what);
+        assert.equal(res.reposScanned, c.skip ? 0 : 1, c.what);
+        assert.equal(
+          existsSync(lockPath),
+          c.skip,
+          c.skip
+            ? `${c.what}: another scan's lock must be left alone`
+            : `${c.what}: the lock taken over must be released again`,
+        );
+      }
     } finally {
       restore();
       await sb.cleanup();

@@ -18,7 +18,7 @@ import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { getAllRepos } from "./ccs-db.js";
 import { maskSecrets } from "./ccs-secrets.js";
-import { sanitizeSessionCwd, stripControlChars } from "./ccs-sanitize.js";
+import { linesForTerminal, sanitizeSessionCwd, stripControlChars, textForTerminal, } from "./ccs-sanitize.js";
 import { extractText, nowIso, MAX_JSONL_SIZE, UUID_RE } from "./ccs-utils.js";
 // ---------------------------------------------------------------------------
 // Constants
@@ -480,7 +480,10 @@ export async function scanSessions(db) {
                     indexed++;
                 }
                 catch (err) {
-                    process.stderr.write(`[ccs-scan] session ${uuid}: ${err instanceof Error ? err.message : String(err)}\n`);
+                    // Node names the file it could not read, so the conversation's own
+                    // folder — a name ccs did not write — ends up on this line.
+                    process.stderr.write(`[ccs-scan] session ${textForTerminal(uuid)}: ` +
+                        `${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`);
                 }
             }
         }

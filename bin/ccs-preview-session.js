@@ -7,7 +7,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { maskSecrets } from "./ccs-secrets.js";
-import { stripControlChars } from "./ccs-sanitize.js";
+import { linesForTerminal, stripControlChars } from "./ccs-sanitize.js";
 import { extractText, truncate, MAX_JSONL_SIZE, UUID_RE, } from "./ccs-utils.js";
 import { pathToFileURL } from "node:url";
 import { t } from "./ccs-i18n.js";
@@ -129,7 +129,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
         process.exit(1);
     }
     renderSessionPreview(sessionId).catch((err) => {
-        console.error(`[ccs-preview-session] fatal: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`[ccs-preview-session] fatal: ${linesForTerminal(err instanceof Error ? err.message : String(err))}`);
         process.exit(1);
     });
 }

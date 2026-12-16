@@ -15,6 +15,7 @@ import { existsSync } from "node:fs";
 import { getPaths } from "./ccs-config.ts";
 import { openDb, deleteSession } from "./ccs-db.ts";
 import { UUID_RE } from "./ccs-utils.ts";
+import { linesForTerminal } from "./ccs-sanitize.ts";
 
 function main(): number {
   const uuid = process.argv[2] ?? "";
@@ -39,7 +40,7 @@ function main(): number {
     return 0;
   } catch (err) {
     process.stderr.write(
-      `[ccs-delete-session] ${err instanceof Error ? err.message : String(err)}\n`,
+      `[ccs-delete-session] ${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`,
     );
     return 1;
   }

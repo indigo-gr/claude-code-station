@@ -355,3 +355,163 @@ describe("JSON on stdout", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// The notices on stderr
+// ---------------------------------------------------------------------------
+// A notice names what repos.yml says — a name, a path, the text of a YAML
+// error — and those are shown as they were written, not cleaned. So the line
+// itself escapes what a terminal acts on (C0 with ESC, DEL, C1, the marks
+// that reorder text, U+2028-U+2029) as \uXXXX, and leaves everything else —
+// Japanese, emoji, the em dash in the notice — exactly as it is.
+
+/** C0 too: what a plain stderr line must not pass on as written. */
+const RAW_TEXT = new RegExp(
+  "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f" +
+    "\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2028\\u2029\\u2066-\\u2069]",
+);
+const esc = (c: string) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0");
+
+describe("notices on stderr", () => {
+  test("a name written with U+202E: the warning and the scan's line escape it, nothing raw is left", async () => {
+    const box = await makeBox();
+    try {
+      // The folder is not made: the entry warns (its name is in the line)
+      // and the scan of that entry fails (its name is in that line too).
+      await writeFile(
+        box.reposYml,
+        `version: 1\nrepos:\n  - name: lock${RLO}ed\n    path: ~/gone\n`,
+      );
+      const res = run(box, [], "en");
+      assert.equal(res.code, 0, res.stderr);
+      assert.doesNotMatch(res.stderr, RAW_TEXT, res.stderr);
+      const want = `lock${esc(RLO)}ed`;
+      assert.ok(res.stderr.includes(`[ccs] path not found: ~/gone (repos[0] "${want}")`), res.stderr);
+      assert.ok(res.stderr.includes(`[ccs-scan] ${want}: path not found:`), res.stderr);
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("a Japanese and emoji name is shown as it was written", async () => {
+    const box = await makeBox();
+    try {
+      const name = "制作チーム🎬";
+      await writeFile(box.reposYml, `version: 1\nrepos:\n  - name: ${name}\n    path: ~/gone\n`);
+      const res = run(box, [], "en");
+      assert.equal(res.code, 0, res.stderr);
+      assert.ok(res.stderr.includes(`[ccs-scan] ${name}: path not found:`), res.stderr);
+      assert.ok(!res.stderr.includes("\\u"), `nothing was escaped away\n${res.stderr}`);
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("the fatal line of a value repos.yml cannot have escapes DEL, C1 and U+202E", async () => {
+    const box = await makeBox();
+    try {
+      await dirs(box, "w");
+      for (const [what, bad] of [["U+202E", RLO], ["DEL", DEL], ["C1", C1]] as const) {
+        await writeFile(
+          box.reposYml,
+          `version: 1\ndefaults:\n  ui: "fan${bad}cy"\nrepos:\n  - name: web\n    path: ~/w\n`,
+        );
+        const res = run(box, [], "en");
+        assert.equal(res.code, 0, `${what}: ${res.stderr}`);
+        assert.doesNotMatch(res.stderr, RAW_TEXT, `${what}: ${res.stderr}`);
+        assert.ok(
+          res.stderr.includes(`[ccs-scan] fatal:`) && res.stderr.includes(`fan${esc(bad)}cy`),
+          `${what}: ${res.stderr}`,
+        );
+      }
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("a YAML error keeps its own lines, and still escapes what a terminal acts on", async () => {
+    const box = await makeBox();
+    try {
+      // The parser's message is several lines (the line it stopped on, then
+      // the text around it): a notice people read, so the line breaks stay.
+      await writeFile(
+        box.reposYml,
+        `version: 1\nrepos:\n  - name: we${RLO}b\n  path: ~/w\n`,
+      );
+      const res = run(box, [], "en");
+      assert.equal(res.code, 0, res.stderr);
+      assert.doesNotMatch(res.stderr, RAW_TEXT, res.stderr);
+      const fatal = res.stderr.split("\n").findIndex((l) => l.includes("[ccs-scan] fatal:"));
+      assert.ok(fatal >= 0, res.stderr);
+      assert.ok(
+        res.stderr.split("\n").length > fatal + 2,
+        `the parser's own lines are folded into one\n${res.stderr}`,
+      );
+      assert.ok(!res.stderr.includes(esc("\n")), `a line break was written as an escape\n${res.stderr}`);
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("the machine interface's human line escapes a note and a reason's detail", async () => {
+    // One answer per process (emit answers once), so each case gets a module
+    // instance of its own — the query string is what makes Node load it again.
+    const MACHINE = pathToFileURL(join(BIN_DIR, "ccs-machine.ts")).href;  // the build under test
+    const say = async (n: number, outcome: unknown): Promise<string> => {
+      const { emit } = (await import(`${MACHINE}?case=${n}`)) as typeof import("../bin/ccs-machine.ts");
+      const lines: string[] = [];
+      const write = process.stderr.write;
+      process.stderr.write = ((s: string) => {
+        lines.push(String(s));
+        return true;
+      }) as typeof process.stderr.write;
+      try {
+        emit("doctor", outcome as Parameters<typeof emit>[1], false);
+      } finally {
+        process.stderr.write = write;
+      }
+      assert.equal(lines.length, 1, lines.join(""));
+      return lines[0];
+    };
+    const note = await say(1, { status: "rejected", reasons: [], note: `see ${RLO}${DEL} this` });
+    const words = await say(2, {
+      status: "rejected",
+      reasons: [{ vocab: "ccs.cli", code: "invalid_value", detail: `a${C1}b` }],
+    });
+    for (const line of [note, words]) assert.doesNotMatch(line, RAW_TEXT, line);
+    assert.ok(note.includes(`see ${esc(RLO)}${esc(DEL)} this`), note);
+    assert.ok(words.includes(`invalid_value (a${esc(C1)}b)`), words);
+  });
+  // The settings folder's name comes from the environment, not from
+  // repos.yml, and `ccs init`'s own line names the file it wrote into.
+  test("the line after adding entries escapes the settings path, and keeps a Japanese one", async () => {
+    const box = await makeBox();
+    try {
+      await dirs(box, "w", "w2");
+      for (const [what, folder, shown] of [
+        ["U+202E", `cfg${RLO}dir`, `cfg${esc(RLO)}dir`],
+        ["Japanese and emoji", "設定\u{1f4c1}", "設定\u{1f4c1}"],
+      ] as const) {
+        const cfg = join(box.home, folder);
+        await mkdir(join(cfg, "ccs"), { recursive: true });
+        await writeFile(
+          join(cfg, "ccs", "repos.yml"),
+          `version: 1\nrepos:\n  - name: web\n    path: ~/w\n`,
+        );
+        const res = spawnSync(NODE, [join(BIN_DIR, "ccs-init.ts"), "append"], {
+          encoding: "utf-8",
+          env: envFor(box, { XDG_CONFIG_HOME: cfg, CCS_LANG_RESOLVED: "en" }),
+          input: `w2\t${join(box.home, "w2")}\n`,
+        });
+        assert.equal(res.status, 0, `${what}: ${res.stderr}`);
+        assert.doesNotMatch(res.stderr ?? "", RAW_TEXT, `${what}: ${res.stderr}`);
+        assert.ok(
+          (res.stderr ?? "").includes(`${shown}/ccs/repos.yml`),
+          `${what}: ${res.stderr}`,
+        );
+      }
+    } finally {
+      await box.cleanup();
+    }
+  });
+});

@@ -25,7 +25,7 @@
 import { homedir } from "node:os";
 import { openDb, getMeta, reposAddedColumns } from "./ccs-db.ts";
 import { getPaths } from "./ccs-config.ts";
-import { SHELL_METACHARS } from "./ccs-sanitize.ts";
+import { linesForTerminal, SHELL_METACHARS } from "./ccs-sanitize.ts";
 import {
   sessionGate,
   sessionShown,
@@ -437,7 +437,7 @@ function main(): number {
         `${t("list_no_cache")}\n`,
       );
     } else {
-      process.stderr.write(`[ccs-list] fatal: ${msg}\n`);
+      process.stderr.write(`[ccs-list] fatal: ${linesForTerminal(msg)}\n`);
     }
     return 1;
   } finally {

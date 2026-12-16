@@ -19,7 +19,7 @@ import { basename, join, relative } from "node:path";
 import { parseDocument, isSeq } from "yaml";
 import { ensureConfigDir, getPaths, loadConfig } from "./ccs-config.js";
 import { EditStop, runEditSync } from "./ccs-config-edit.js";
-import { hasControlChars, hasShellMetachars, jsonForTerminal } from "./ccs-sanitize.js";
+import { hasControlChars, hasShellMetachars, jsonForTerminal, linesForTerminal, textForTerminal, } from "./ccs-sanitize.js";
 import { pathToFileURL } from "node:url";
 import { t } from "./ccs-i18n.js";
 // ---------------------------------------------------------------------------
@@ -245,7 +245,7 @@ async function cliAppend() {
     }
     const paths = getPaths();
     appendAndValidate(paths.reposYml, candidates);
-    process.stderr.write(`${t("init_added", { n: candidates.length, file: paths.reposYml })}\n`);
+    process.stderr.write(`${t("init_added", { n: candidates.length, file: textForTerminal(paths.reposYml) })}\n`);
     return 0;
 }
 function cliScaffold() {
@@ -268,7 +268,7 @@ async function main() {
         return 1;
     }
     catch (err) {
-        process.stderr.write(`[ccs-init] ${err instanceof Error ? err.message : String(err)}\n`);
+        process.stderr.write(`[ccs-init] ${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`);
         return 1;
     }
 }
@@ -282,7 +282,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     (code) => {
         process.exitCode = code;
     }, (err) => {
-        process.stderr.write(`[ccs-init] fatal: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.stderr.write(`[ccs-init] fatal: ${linesForTerminal(err instanceof Error ? err.message : String(err))}\n`);
         process.exit(1);
     });
 }

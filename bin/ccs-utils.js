@@ -73,13 +73,12 @@ export function isUnderPath(child, parent) {
 }
 export function sessionGate(home, hideUnder) {
     const seen = new Map();
+    const seenReal = new Map();
     const hide = hideUnder.map((d) => resolve(d));
     const real = [];
     for (const d of hide) {
         try {
-            const r = realpathSync(d);
-            if (r !== d)
-                real.push(r);
+            real.push(realpathSync(d));
         }
         catch {
             // absent folder: the written path above is all there is to compare
@@ -111,6 +110,20 @@ export function sessionGate(home, hideUnder) {
             seen.set(dir, ok);
             return ok;
         },
+        realOf: (dir) => {
+            const known = seenReal.get(dir);
+            if (known !== undefined)
+                return known;
+            let real = dir;
+            try {
+                real = realpathSync(dir);
+            }
+            catch {
+                // gone since it was stat'ed: the path as written is all there is
+            }
+            seenReal.set(dir, real);
+            return real;
+        },
     };
 }
 /** `child` is `dir` itself or sits inside it (path-segment aware). */
@@ -136,16 +149,11 @@ export function sessionShown(cwd, gate) {
     const underHome = atOrUnder(path, gate.home);
     // realpath only when the answer can still change: the folder is not inside
     // $HOME as written (a home reached through a link — macOS /var ->
-    // /private/var — is the same folder, and its conversations must stay), or a
-    // hidden folder is itself a link. Otherwise no extra call per row.
+    // /private/var — is the same folder, and its conversations must stay), or
+    // there is a hidden folder to compare against — the written cwd may be a
+    // link into it. With nothing hidden, no extra call per row.
     if (!underHome || gate.hideUnderReal.length > 0) {
-        let real = path;
-        try {
-            real = realpathSync(path);
-        }
-        catch {
-            // gone between the stat above and here: treated as the written path
-        }
+        const real = gate.realOf(path);
         if (!underHome && !atOrUnder(real, gate.homeReal))
             return false;
         if (gate.hideUnderReal.some((d) => atOrUnder(real, d)))
