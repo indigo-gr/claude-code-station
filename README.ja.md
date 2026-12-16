@@ -161,6 +161,14 @@ npm install
 
 `install.sh --with-deps` で `npm install` も install.sh に任せられる。`install.sh` は実行に要る依存を解決するため、checkout の `node_modules` をインストール先に symlink する（checkout は残しておくこと）。コピーした `.ts` は Node がそのまま動かす（24.12.0 以上）。`tsx` は要らない。
 
+`install.sh` は、入れたバージョンと写した元の checkout を `~/.claude/scripts/ccs-install-info` に記録する。`ccs --version` はそのバージョンを出し、新しいバージョンが出たら知らせる（[更新の確認](#更新の確認)）。上げ方:
+
+```bash
+cd <your checkout> && git pull && npm install && ./install.sh
+```
+
+checkout を消したり動かしたりした時も、バージョンはそのまま出る（上げ先が無いので、更新の知らせは出ない）。
+
 #### 手動インストール
 
 ```bash
@@ -171,6 +179,8 @@ chmod +x ~/.claude/scripts/ccs ~/.claude/scripts/ccs-delete.sh
 # Add to ~/.zshrc or ~/.bashrc
 export PATH="$PATH:$HOME/.claude/scripts"
 ```
+
+この形で手でコピーすると、ccs は出せるバージョンを持たず（`0.0.0-dev`）、更新も知らせない（記録するのは `install.sh`）。
 
 ---
 
@@ -485,12 +495,12 @@ ccs は `~/.cache/ccs/state.db`（または `$XDG_CACHE_HOME/ccs/state.db`）に
 
 npm に新しいバージョンがあると、ccs が知らせる。一覧の枠に知らせを出し、一覧を閉じた後に上げ方のコマンドを出す。
 
-- **上げ方は入れ方に合わせる** — npm で入れた時（`github:…` から入れた時も。npm のパッケージで置き換わる）は `npm install -g @indigo-gr/claude-code-station`、clone の `bin/ccs` を使う時は `cd <your clone> && git pull && npm install`。
+- **上げ方は入れ方に合わせる** — npm で入れた時（`github:…` から入れた時も。npm のパッケージで置き換わる）は `npm install -g @indigo-gr/claude-code-station`、clone の `bin/ccs` を使う時は `cd <your clone> && git pull && npm install`、[コピーインストール](#コピーインストールcheckout)の時は `cd <your checkout> && git pull && npm install && ./install.sh`。
 - **要る時は Node を先に** — 新しいバージョンが今より新しい Node を要る時（その `engines.node`）は、要る Node と、ccs より先に Node を上げることを知らせる。端末の幅が足りれば、枠に「先に Node を上げる」も足す。
 
 - **何をどこに送るか** — 1 日に 1 回まで（失敗の後は 1 時間後）、HTTPS の `GET https://registry.npmjs.org/-/package/%40indigo-gr%2Fclaude-code-station/dist-tags` を 1 回。そこにリリースの名前があれば、そのリリースの公開の情報（`GET https://registry.npmjs.org/%40indigo-gr%2Fclaude-code-station/<latest>`。要る Node を読むため）をもう 1 回。どちらにも ccs のバージョン・リポジトリ・セッション・マシンの情報は入らない（2 つ目の URL のバージョンは npm の latest そのもの）。レジストリに届くのは、リクエストそのもの・IP アドレス・Node の既定の User-Agent だけ。
 - **じゃまをしない** — 確認は裏で 3 秒の時間制限つきで行い、その答えは次の起動で使う。起動の時は `~/.cache/ccs/update-check`（または `$XDG_CACHE_HOME/ccs/update-check`）を読むだけ。オフラインの時や答えが使えない時は、今までどおりに動く。HTTP のプロキシの設定は使わないので、プロキシの内側では確認が静かに失敗するだけ。
-- **知らせない時** — 最新かそれより新しいバージョンを使っている時・npm の latest がプレリリースの時・手元のバージョンがプレリリースかコピーインストール（`0.0.0-dev`）の時。確認の失敗だけでは知らせないが、前の確認で見つけたバージョンは知らせる。
+- **知らせない時** — 最新かそれより新しいバージョンを使っている時・npm の latest がプレリリースの時・手元のバージョンがプレリリースか手動インストール（`0.0.0-dev`）の時・コピーインストールの元の checkout を消した／動かした時（上げ方のコマンドを出せないため）。確認の失敗だけでは知らせないが、前の確認で見つけたバージョンは知らせる。
 - **止める** — `CCS_NO_UPDATE_CHECK=1`（空でない値なら何でも）を設定するか、`repos.yml` の `defaults:` の下に `update_check: false` を書く（`ccs config set defaults.update_check false`）。通信せず、キャッシュも読まない。環境変数がファイルより強い（`update_check: true` でも、設定した環境変数は戻らない）。ccs の更新をほかの道具で管理している時に使う。
 - **ほかのレジストリ** — `CCS_UPDATE_REGISTRY=https://registry.example.com` で、代わりにそのサーバーに問い合わせる。
 

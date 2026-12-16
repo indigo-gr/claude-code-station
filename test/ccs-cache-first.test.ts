@@ -445,6 +445,7 @@ describe("bin/ccs: the list from the cache first (stub fzf)", () => {
       let env = await readFile(sb.claudeEnv, "utf-8");
       assert.ok(!/^CCS_ACT_/m.test(env), env.split("\n").filter((l) => l.startsWith("CCS_")).join("\n"));
       assert.ok(!/^CCS_RESTART_QUERY=/m.test(env));
+      assert.ok(!/^CCS_PRODUCT_VERSION=/m.test(env), "the version ccs decided stays inside ccs");
 
       // The language switch ends fzf with the restart line; ccs starts again
       // (the scan of the first start may still be running) and then picks.
@@ -461,6 +462,7 @@ describe("bin/ccs: the list from the cache first (stub fzf)", () => {
       env = await readFile(sb.claudeEnv, "utf-8");
       assert.ok(!/^CCS_ACT_/m.test(env), env.split("\n").filter((l) => l.startsWith("CCS_")).join("\n"));
       assert.ok(!/^CCS_RESTART_QUERY=/m.test(env));
+      assert.ok(!/^CCS_PRODUCT_VERSION=/m.test(env), "the version ccs decided stays inside ccs");
     } finally {
       await sb.cleanup();
     }

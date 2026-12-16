@@ -10,7 +10,7 @@
 
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, writeFile, readFile, access, symlink, cp } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile, readFile, access, realpath, stat, symlink, cp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
@@ -30,6 +30,12 @@ interface Box {
 }
 
 const exists = (p: string) => access(p).then(() => true, () => false);
+
+/** The names in a directory (an absent one reads as empty). */
+async function readdirNames(dir: string): Promise<string[]> {
+  const { readdir } = await import("node:fs/promises");
+  return readdir(dir).catch(() => [] as string[]);
+}
 
 /** A HOME with stub fzf (picks the first row matching $STUB_PICK) and stub claude. */
 async function makeBox(): Promise<Box> {
@@ -68,6 +74,9 @@ grep -m1 -- "$STUB_PICK" || exit 1
     LANG: "en_US.UTF-8",
   };
   for (const k of ["CCS_LANG", "CCS_LANG_RESOLVED", "LC_ALL", "LC_MESSAGES"]) delete env[k];
+  // Set by bin/ccs for the modules it starts: a suite run from inside a
+  // session ccs opened would otherwise hand every ccs here that version.
+  delete env.CCS_PRODUCT_VERSION;
   delete env.CCS_CMD;
   delete env.CCR_CMD;
   delete env.CCS_UI;
@@ -1156,4 +1165,122 @@ describe("the Node version that ccs needs", () => {
       }
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// install.sh records what it copied (ccs-install-info)
+// ---------------------------------------------------------------------------
+//
+// The copies carry no package.json, so without this record ccs runs as
+// 0.0.0-dev and offers no upgrade. install.sh is the only writer; what ccs
+// makes of the file is in test/ccs-shell.test.ts.
+
+describe("install.sh records the version it copied", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const PACKAGE_NAME = "@indigo-gr/claude-code-station";
+  const infoPathIn = (home: string) => join(home, ".claude", "scripts", "ccs-install-info");
+
+  /** A checkout to install from: install.sh, bin/, and the package.json given. */
+  async function fakeCheckout(box: Box, name: string, manifest: string | null): Promise<string> {
+    const dir = join(box.root, name);
+    await mkdir(dir, { recursive: true });
+    await cp(join(repoRoot, "bin"), join(dir, "bin"), { recursive: true });
+    await cp(join(repoRoot, "install.sh"), join(dir, "install.sh"));
+    if (manifest !== null) await writeFile(join(dir, "package.json"), manifest);
+    return dir;
+  }
+
+  const ownManifest = (version: string) =>
+    JSON.stringify({ name: PACKAGE_NAME, version }, null, 2) + "\n";
+
+  function install(box: Box, dir: string): SpawnSyncReturns<string> {
+    return spawnSync("bash", [join(dir, "install.sh")], {
+      encoding: "utf-8",
+      env: box.env,
+      cwd: box.home,
+      input: "",
+      timeout: 120_000,
+    });
+  }
+
+  test("the version and the checkout are written, after the copies, and ccs reads them", async () => {
+    const box = await makeBox();
+    try {
+      const dir = await fakeCheckout(box, "checkout", ownManifest("9.9.9"));
+      const real = await realpath(dir);
+      const r = install(box, dir);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.ok(r.stdout.includes(`Recorded version 9.9.9 (from ${real})`), r.stdout);
+      const info = infoPathIn(box.home);
+      assert.equal(await readFile(info, "utf-8"), `format=1\nversion=9.9.9\nsource=${real}\n`);
+      // Never older than the ccs beside it: ccs refuses an older record.
+      const scripts = join(box.home, ".claude", "scripts");
+      assert.ok((await stat(info)).mtimeMs >= (await stat(join(scripts, "ccs"))).mtimeMs);
+      // Nothing half-written is left where the record is built.
+      const left = (await readdirNames(scripts)).filter((n) => n.startsWith(".ccs-install-info"));
+      assert.deepEqual(left, []);
+      // The copy says the version it was installed from.
+      const v = spawnSync("bash", [join(scripts, "ccs"), "--version"], { encoding: "utf-8", env: box.env });
+      assert.equal(v.stdout.trim(), "ccs v9.9.9", v.stdout + v.stderr);
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  for (const [name, manifest] of [
+    ["another package's package.json", JSON.stringify({ name: "someone-else", version: "5.5.5" }, null, 2) + "\n"],
+    ["a package.json with no version", JSON.stringify({ name: PACKAGE_NAME }, null, 2) + "\n"],
+    ["a version that is not a plain string", JSON.stringify({ name: PACKAGE_NAME, version: 1 }, null, 2) + "\n"],
+    ["a broken package.json", '{"name": "@indigo-gr/claude\n{{{ not json'],
+    ["no package.json at all", null],
+  ] as const) {
+    test(`${name}: nothing is recorded and the copy stays 0.0.0-dev`, async () => {
+      const box = await makeBox();
+      try {
+        const dir = await fakeCheckout(box, "checkout", manifest);
+        const r = install(box, dir);
+        assert.equal(r.status, 0, r.stdout + r.stderr);
+        assert.ok(!r.stdout.includes("Recorded version"), r.stdout);
+        assert.equal(await exists(infoPathIn(box.home)), false);
+        const scripts = join(box.home, ".claude", "scripts");
+        const v = spawnSync("bash", [join(scripts, "ccs"), "--version"], { encoding: "utf-8", env: box.env });
+        assert.equal(v.stdout.trim(), "ccs v0.0.0-dev", v.stdout + v.stderr);
+      } finally {
+        await box.cleanup();
+      }
+    });
+  }
+
+  test("an earlier install's record is dropped, whether or not a new one is written", async () => {
+    const box = await makeBox();
+    try {
+      const good = await fakeCheckout(box, "checkout-good", ownManifest("9.9.9"));
+      assert.equal(install(box, good).status, 0);
+      assert.ok(await exists(infoPathIn(box.home)));
+      // Installing from a checkout that records nothing must not leave the
+      // previous version's number behind.
+      const other = await fakeCheckout(box, "checkout-other", JSON.stringify({ name: "someone-else", version: "5.5.5" }) + "\n");
+      assert.equal(install(box, other).status, 0);
+      assert.equal(await exists(infoPathIn(box.home)), false);
+      const scripts = join(box.home, ".claude", "scripts");
+      const v = spawnSync("bash", [join(scripts, "ccs"), "--version"], { encoding: "utf-8", env: box.env });
+      assert.equal(v.stdout.trim(), "ccs v0.0.0-dev", v.stdout + v.stderr);
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("installing again writes the new version", async () => {
+    const box = await makeBox();
+    try {
+      assert.equal(install(box, await fakeCheckout(box, "checkout-1", ownManifest("9.9.9"))).status, 0);
+      const second = await fakeCheckout(box, "checkout-2", ownManifest("9.9.10"));
+      assert.equal(install(box, second).status, 0);
+      const info = await readFile(infoPathIn(box.home), "utf-8");
+      assert.ok(info.includes("version=9.9.10\n"), info);
+      assert.ok(info.includes(`source=${await realpath(second)}\n`), info);
+    } finally {
+      await box.cleanup();
+    }
+  });
 });

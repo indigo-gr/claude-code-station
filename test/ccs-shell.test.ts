@@ -25,10 +25,12 @@ import {
   readdir,
   readFile,
   realpath,
+  stat,
+  utimes,
 } from "node:fs/promises";
 import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -1290,6 +1292,9 @@ describe("bin/ccs update notice (stub fzf)", () => {
   }
 
   // install.sh and the README's manual install copy bin/ without package.json.
+  // This is the hand-made copy (`cp bin/ccs …`): no ccs-install-info beside
+  // the scripts, so nothing says what was copied. The install.sh case, which
+  // does leave that file, is the describe block below.
   test("a copy install runs as 0.0.0-dev and gets no notice", async () => {
     const sb = await makePickSandbox();
     try {
@@ -1670,6 +1675,277 @@ describe("bin/ccs reads the version strictly (stub fzf)", () => {
     try {
       const bin = await makeBuild(sb.root, pkg('"version": "1.2.3-rc.1+build.5"'));
       assert.equal(runSimple(sb, "", ["--version"], { bin }).stdout.trim(), "ccs v1.2.3-rc.1+build.5");
+    } finally {
+      await sb.cleanup();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// bin/ccs — the record install.sh leaves beside the scripts (ccs-install-info)
+// ---------------------------------------------------------------------------
+//
+// A copy install has no package.json of this package, so without this file ccs
+// runs as 0.0.0-dev (the test above). install.sh writes the version it copied
+// and the checkout it copied from; ccs reads that file and nothing else, and
+// only when it holds the shape ccs knows. Everything here is the reading side:
+// what install.sh writes is in test/ccs-hardening.test.ts.
+
+/** The record as install.sh writes it, with the keys a test wants. */
+function infoText(parts: { format?: string; version?: string; source?: string }): string {
+  const lines: string[] = [];
+  if (parts.format !== undefined) lines.push(`format=${parts.format}`);
+  if (parts.version !== undefined) lines.push(`version=${parts.version}`);
+  if (parts.source !== undefined) lines.push(`source=${parts.source}`);
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * A copy install as install.sh leaves it: bin/ with no package.json of this
+ * package (unless `manifest` says otherwise), and the record beside the
+ * scripts. The record is written after the copy, so it is never older than
+ * the ccs beside it — which is what bin/ccs checks.
+ */
+async function makeCopyInstall(
+  root: string,
+  info: string | null,
+  manifest: string | null = null,
+): Promise<{ bin: string; infoPath: string }> {
+  const bin = await makeBuild(root, manifest);
+  const infoPath = join(dirname(bin), "ccs-install-info");
+  if (info !== null) await writeFile(infoPath, info);
+  return { bin, infoPath };
+}
+
+/**
+ * A checkout as ccs tests for one: a folder with install.sh in it. The path
+ * comes back resolved, because that is what install.sh records (`cd -P`), and
+ * ccs matches it against the resolved HOME to shorten it to `~`.
+ */
+async function fakeCheckout(dir: string): Promise<string> {
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "install.sh"), "#!/usr/bin/env bash\n", { mode: 0o755 });
+  return await realpath(dir);
+}
+
+const upgradeFrom = (dir: string) => `cd ${dir} && git pull && npm install && ./install.sh`;
+
+describe("bin/ccs reads the copy install's record (stub fzf)", () => {
+  test("the recorded version is the version everywhere, and the notice says how to upgrade", async () => {
+    const sb = await makePickSandbox();
+    try {
+      const checkout = await fakeCheckout(join(sb.root, "checkout"));
+      const { bin } = await makeCopyInstall(sb.root, infoText({ format: "1", version: "9.9.9", source: checkout }));
+      await writeUpdateCache(sb, freshCache("99.0.0"));
+      const version = runSimple(sb, "", ["--version"], { bin });
+      assert.equal(version.code, 0, version.stderr);
+      assert.equal(version.stdout.trim(), "ccs v9.9.9");
+      const res = runSimple(sb, "new:Studio-web", ["--no-scan"], { bin });
+      assert.equal(res.code, 0, res.stderr);
+      assert.ok(borderLabel(await fzfArgs(sb))?.includes("ccs v9.9.9"), borderLabel(await fzfArgs(sb)));
+      assert.equal(upgradeIn(res.stderr), upgradeFrom(checkout), res.stderr);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("a checkout under HOME is shown with ~", async () => {
+    const sb = await makePickSandbox();
+    try {
+      const checkout = await fakeCheckout(join(sb.home, "code", "ccs"));
+      const { bin } = await makeCopyInstall(sb.root, infoText({ format: "1", version: "9.9.9", source: checkout }));
+      await writeUpdateCache(sb, freshCache("99.0.0"));
+      const res = runSimple(sb, "new:Studio-web", ["--no-scan"], { bin });
+      assert.equal(res.code, 0, res.stderr);
+      assert.equal(upgradeIn(res.stderr), upgradeFrom("~/code/ccs"), res.stderr);
+      // What is printed is one word of a shell line, and ~ brings the reader
+      // back to the checkout (HOME as the shell knows it, not resolved).
+      const word = upgradeIn(res.stderr)?.replace(/^cd /, "").replace(/ &&.*$/, "") ?? "";
+      assert.deepEqual(bashWords(word, sb.home, sb.root), ["1", join(sb.home, "code", "ccs")]);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  for (const [name, dirName] of [
+    ["a space", "my ccs checkout"],
+    ["a quote", "ccs's checkout"],
+    ["a dollar sign", "ccs-$HOME-checkout"],
+  ] as const) {
+    test(`a checkout whose name holds ${name} is quoted in the command`, async () => {
+      const sb = await makePickSandbox();
+      try {
+        const checkout = await fakeCheckout(join(sb.home, dirName));
+        const { bin } = await makeCopyInstall(sb.root, infoText({ format: "1", version: "9.9.9", source: checkout }));
+        await writeUpdateCache(sb, freshCache("99.0.0"));
+        const res = runSimple(sb, "new:Studio-web", ["--no-scan"], { bin });
+        assert.equal(res.code, 0, res.stderr);
+        const command = upgradeIn(res.stderr) ?? "";
+        assert.ok(command.endsWith(" && git pull && npm install && ./install.sh"), command);
+        // Pasted into a shell it is one word again, and the checkout itself:
+        // no ~ (a quote would make it literal), nothing expanded.
+        const word = command.replace(/^cd /, "").replace(/ &&.*$/, "");
+        assert.deepEqual(bashWords(word, sb.home, sb.root), ["1", checkout], command);
+      } finally {
+        await sb.cleanup();
+      }
+    });
+  }
+
+  test("the record wins over another package's package.json beside bin/", async () => {
+    const sb = await makePickSandbox();
+    try {
+      const checkout = await fakeCheckout(join(sb.root, "checkout"));
+      const manifest = JSON.stringify({ name: "someone-else", version: "5.5.5" }, null, 2) + "\n";
+      const { bin } = await makeCopyInstall(
+        sb.root,
+        infoText({ format: "1", version: "9.9.9", source: checkout }),
+        manifest,
+      );
+      await writeUpdateCache(sb, freshCache("99.0.0"));
+      assert.equal(runSimple(sb, "", ["--version"], { bin }).stdout.trim(), "ccs v9.9.9");
+      const res = runSimple(sb, "new:Studio-web", ["--no-scan"], { bin });
+      assert.equal(res.code, 0, res.stderr);
+      assert.ok(!res.stderr.includes("5.5.5"), res.stderr);
+      assert.equal(upgradeIn(res.stderr), upgradeFrom(checkout), res.stderr);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  // The version is shown, but there is nothing to tell someone who cannot act
+  // on it: no command, so no notice at all.
+  for (const [name, source] of [
+    ["no source line", undefined],
+    ["a checkout that is gone", "<gone>"],
+    ["a relative path", "checkout"],
+    ["a path with a control character", "/tmp/ccs\u001b[31m"],
+    ["a path longer than 1024 characters", "/tmp/" + "x".repeat(1100)],
+  ] as const) {
+    test(`${name}: the version is shown and no notice is given`, async () => {
+      const sb = await makePickSandbox();
+      try {
+        const src = source === "<gone>" ? join(sb.root, "gone") : source;
+        const { bin } = await makeCopyInstall(sb.root, infoText({ format: "1", version: "9.9.9", source: src }));
+        await writeUpdateCache(sb, freshCache("99.0.0"));
+        assert.equal(runSimple(sb, "", ["--version"], { bin }).stdout.trim(), "ccs v9.9.9");
+        const res = runSimple(sb, "new:Studio-web", ["--no-scan"], { bin });
+        assert.equal(res.code, 0, res.stderr);
+        assert.ok(borderLabel(await fzfArgs(sb))?.includes("ccs v9.9.9"));
+        assert.equal(hasNotice(res, await fzfArgs(sb)), false, res.stderr);
+      } finally {
+        await sb.cleanup();
+      }
+    });
+  }
+
+  test("a checkout folder without install.sh in it is not offered", async () => {
+    const sb = await makePickSandbox();
+    try {
+      const dir = join(sb.root, "not-a-checkout");
+      await mkdir(dir, { recursive: true });
+      const { bin } = await makeCopyInstall(sb.root, infoText({ format: "1", version: "9.9.9", source: dir }));
+      await writeUpdateCache(sb, freshCache("99.0.0"));
+      assert.equal(runSimple(sb, "", ["--version"], { bin }).stdout.trim(), "ccs v9.9.9");
+      const res = runSimple(sb, "new:Studio-web", ["--no-scan"], { bin });
+      assert.equal(hasNotice(res, await fzfArgs(sb)), false, res.stderr);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  // Not the shape ccs knows: the file is as good as absent — 0.0.0-dev, no
+  // notice, nothing said about it, and ccs still opens the list.
+  for (const [name, text] of [
+    ["a later format", infoText({ format: "2", version: "9.9.9" })],
+    ["no format line", "version=9.9.9\n"],
+    ["a format that is not a number", infoText({ format: "1.0", version: "9.9.9" })],
+    ["a version with a space", infoText({ format: "1", version: "9.9.9 x" })],
+    ["a version with a shell command in it", infoText({ format: "1", version: "$(touch pwned)" })],
+    ["a version with an escape sequence", infoText({ format: "1", version: "9.9.9\u001b[31m" })],
+    ["an empty version", infoText({ format: "1", version: "" })],
+    ["a version of 33 characters", infoText({ format: "1", version: "9".repeat(33) })],
+    ["an empty file", ""],
+    ["a file of plain words", "hello\nthere\n"],
+    ["the version on the 9th line", "format=1\n" + "# pad\n".repeat(7) + "version=9.9.9\n"],
+  ] as const) {
+    test(`${name} is not read: 0.0.0-dev and no notice`, async () => {
+      const sb = await makePickSandbox();
+      try {
+        const { bin } = await makeCopyInstall(sb.root, text);
+        await writeUpdateCache(sb, freshCache("99.0.0"));
+        const version = runSimple(sb, "", ["--version"], { bin });
+        assert.equal(version.code, 0, version.stderr);
+        assert.equal(version.stderr, "", "nothing is said about the file");
+        assert.equal(version.stdout.trim(), "ccs v0.0.0-dev", JSON.stringify(text));
+        const res = runSimple(sb, "new:Studio-web", ["--no-scan"], { bin });
+        assert.equal(res.code, 0, res.stderr);
+        assert.ok(borderLabel(await fzfArgs(sb))?.includes("ccs v0.0.0-dev"));
+        assert.equal(hasNotice(res, await fzfArgs(sb)), false, res.stderr);
+        assert.equal(await exists(join(sb.root, "pwned")), false);
+        assert.equal(await exists(join(sb.home, "pwned")), false);
+      } finally {
+        await sb.cleanup();
+      }
+    });
+  }
+
+  test("a symlink where the record goes is not read", async () => {
+    const sb = await makePickSandbox();
+    try {
+      const real = join(sb.root, "elsewhere-install-info");
+      await writeFile(real, infoText({ format: "1", version: "9.9.9" }));
+      const { bin, infoPath } = await makeCopyInstall(sb.root, null);
+      await symlink(real, infoPath);
+      assert.equal(runSimple(sb, "", ["--version"], { bin }).stdout.trim(), "ccs v0.0.0-dev");
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("a record older than ccs itself is left over from an earlier install", async () => {
+    const sb = await makePickSandbox();
+    try {
+      const { bin, infoPath } = await makeCopyInstall(sb.root, infoText({ format: "1", version: "9.9.9" }));
+      assert.equal(runSimple(sb, "", ["--version"], { bin }).stdout.trim(), "ccs v9.9.9", "read while it is newer");
+      // The README's hand copy (`cp` with no -p) over an install.sh install:
+      // ccs is new, the record beside it is the older install's.
+      const ccsTime = (await stat(bin)).mtime;
+      const older = new Date(ccsTime.getTime() - 60_000);
+      await utimes(infoPath, older, older);
+      assert.equal(runSimple(sb, "", ["--version"], { bin }).stdout.trim(), "ccs v0.0.0-dev");
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("a record of the same age as ccs is read (install.sh writes it right after)", async () => {
+    const sb = await makePickSandbox();
+    try {
+      const { bin, infoPath } = await makeCopyInstall(sb.root, infoText({ format: "1", version: "9.9.9" }));
+      // Both are set: a Date holds milliseconds, so copying ccs's own time onto
+      // the record would leave it a fraction older where bash compares finer.
+      const ccsTime = (await stat(bin)).mtime;
+      await utimes(bin, ccsTime, ccsTime);
+      await utimes(infoPath, ccsTime, ccsTime);
+      assert.equal(runSimple(sb, "", ["--version"], { bin }).stdout.trim(), "ccs v9.9.9");
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("a prerelease in the record gets the version but no notice", async () => {
+    const sb = await makePickSandbox();
+    try {
+      const checkout = await fakeCheckout(join(sb.root, "checkout"));
+      const { bin } = await makeCopyInstall(
+        sb.root,
+        infoText({ format: "1", version: "1.0.0-beta.1", source: checkout }),
+      );
+      await writeUpdateCache(sb, freshCache("99.0.0"));
+      assert.equal(runSimple(sb, "", ["--version"], { bin }).stdout.trim(), "ccs v1.0.0-beta.1");
+      const res = runSimple(sb, "new:Studio-web", ["--no-scan"], { bin });
+      assert.equal(hasNotice(res, await fzfArgs(sb)), false, res.stderr);
     } finally {
       await sb.cleanup();
     }

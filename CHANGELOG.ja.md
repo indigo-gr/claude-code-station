@@ -5,6 +5,12 @@
 このプロジェクトの目立つ変更は、すべてこのファイルに書く。
 形は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) にならい、バージョンの付け方は [Semantic Versioning](https://semver.org/lang/ja/spec/v2.0.0.html) に従う。
 
+## [0.8.0] — 2026-12-16
+
+### 追加
+- **コピーインストール（`install.sh`）でも、入れたバージョンが出て、更新を知らせるようになった。** `install.sh` が、入れたバージョンと写した元の checkout を `~/.claude/scripts/ccs-install-info` に記録し、ccs がそれを読む。`ccs --version` と、全部の `--json` の `product_version` が `0.0.0-dev` から本当のバージョンになり、更新の知らせの上げ方は `cd <your checkout> && git pull && npm install && ./install.sh` になる。読む側へ: キー・`schema_version`・`checks[]`・終了コードは変わらず、コピーインストールの出す値だけが変わる。手でコピーした形（`cp bin/ccs …`）は今までどおり `0.0.0-dev` で知らせも出ない。元の checkout を消した／動かした時も、バージョンは出て知らせは出ない（上げ方のコマンドを出せないため）。npm で入れた形と clone の形は変わらない。
+- **npm のパッケージに provenance（どこから公開したかの証明）が付くようになった。** 公開を GitHub Actions から npm の trusted publishing で行うので、公開用のリポジトリのどの commit から公開した物かを `npm audit signatures` で確かめられる。証明が示すのは、パッケージが公開用の tag の中身と同じだという所まで。`bin/*.js` は tag を作る前に `.ts` から作って入れていて、その段は証明に入らない。
+
 ## [0.7.2] — 2026-12-16
 
 ### 修正

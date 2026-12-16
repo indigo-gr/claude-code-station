@@ -55,6 +55,16 @@ v0.6.0 は Node の下限・fzf の下限・起動の形を変えるので、tag
 | `config set defaults.ui` | `classic`・`simple` を書く | `simple` だけ受ける（今までどおり書く）。`classic` などは 6 `invalid_value` | 設定の画面から見た目の選択を外してよい |
 | 言語 | 英語と日本語の混ざり | `--lang`・`CCS_LANG`・`defaults.language` で `ja`・`en`（`i18n.md`）。`doctor` の `settings.language`・`config get` の `defaults.language` を足す（足すだけ） | 替える物なし。人向けの文を読まない決まり（1.8）のまま |
 
+### 1.2.2 次の版の違い（コピーで入れた形のバージョン・出す前に読む側に知らせる物）
+
+`install.sh` で入れたコピーは `package.json` を持たないので、今まで `0.0.0-dev` のままだった。次の版から `install.sh` が入れたバージョンと写した元の checkout を `ccs-install-info`（入れた先のフォルダ・`key=value` の行）に記録し、`bin/ccs` がそれを読む。キー・`schema_version`・`checks[]`・終了コードは変わらず、コピーの形の値だけが変わる。
+
+| 違い | 前 | 次の版 | 読む側の移り方 |
+|---|---|---|---|
+| コピーで入れた形（`install.sh`）の `ccs --version` と、全部の `--json` の `product_version` | `0.0.0-dev` | `install.sh` が記録したバージョン（形は `ccs v<X.Y.Z>` のまま） | `0.0.0-dev` でコピーの形を見分けていれば、ほかの見分け方（`ccs` のパス）に替える |
+| 手でコピーした形（README の `cp bin/ccs …`） | `0.0.0-dev` | `0.0.0-dev` のまま（`ccs-install-info` が無い） | 替える物なし |
+| コピーで入れた形の更新の知らせ | 出ない | 元の checkout がそのまま有れば出る（上げ方は `cd <checkout> && git pull && npm install && ./install.sh`）。checkout が無い・動いた時は、バージョンは出して知らせは出さない | 替える物なし（止め方は 4.4 のまま） |
+
 ### 1.3 JSON の形
 
 全部の口に共通の外側:
@@ -214,6 +224,8 @@ ccs のどの口も同じ表を使う。
 | `config set`・`repo add`・`repo remove` | 出ない | 変えない | `repos.yml`（と `.bak`・一時のロック）。`repo add` は `repos.yml` が無い時、設定のフォルダ（0700）と `repos.yml` を作る（検査に落ちたら両方を消す・4.1） |
 | `open --here` | 出ない（起こしたコマンドは別） | 今の端末で Claude Code を起こす | 書かない |
 | `open --new-window` | 出ない | 端末のアプリの新しいウィンドウを 1 つ開く | 一時の起動ファイル（開いた後に自分で消える・4.6） |
+
+`ccs` は `ccs-install-info`（`ccs` と同じフォルダ・1.2.2）を読むだけで、どの口も書かない。書くのは `install.sh` だけ。
 
 `doctor` は状態をファイルとして残さない（一時のフォルダは終わる時に消す）。呼ぶ側は `ccs doctor --json` を呼んで、その標準出力を読む。
 

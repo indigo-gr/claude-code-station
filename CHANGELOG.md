@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] — 2026-12-16
+
+### Added
+- **A copy install (`install.sh`) now shows the version it was installed from, and gets update notices.** `install.sh` records that version and the checkout it copied from in `~/.claude/scripts/ccs-install-info`, and ccs reads it: `ccs --version` and `product_version` in every `--json` answer go from `0.0.0-dev` to the real version, and the update notice offers `cd <your checkout> && git pull && npm install && ./install.sh`. For readers: the keys, `schema_version`, the `checks[]` and the exit codes do not change — only what a copy install reports. A copy made by hand (`cp bin/ccs …`) stays `0.0.0-dev` with no notice, and so does a copy install whose checkout has been moved or deleted (the version still shows; there is no command to offer). npm installs and clones are unchanged.
+- **The npm package carries a provenance statement.** It is now published by GitHub Actions with npm's trusted publishing, so `npm audit signatures` can check which commit of the public repository it was published from. What the statement covers is that the package is the content of the public tag. The `bin/*.js` files are compiled from the `.ts` sources before the tag is made, and the statement does not cover that step.
+
 ## [0.7.2] — 2026-12-16
 
 ### Fixed

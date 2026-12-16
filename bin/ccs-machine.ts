@@ -200,11 +200,16 @@ export interface Outcome {
 const VERSION_RE = /^[0-9A-Za-z.+-]{1,32}$/;
 
 /**
- * The version `ccs --version` prints: package.json next to bin/, only when it
- * is this package's; `0.0.0-dev` otherwise (copy install, unreadable file).
- * Same rule as bin/ccs's read_package_version.
+ * The version `ccs --version` prints. bin/ccs — the only way a module starts —
+ * decides it and passes it on in CCS_PRODUCT_VERSION, so a copy install
+ * (install.sh, which records its version in ccs-install-info) prints the same
+ * version here as on the frame. Without that variable: package.json next to
+ * bin/, only when it is this package's; `0.0.0-dev` otherwise (a hand-made
+ * copy, an unreadable file). Same rule as bin/ccs's read_package_version.
  */
 export function productVersion(binDir: string = BIN_DIR): string {
+  const passed = process.env.CCS_PRODUCT_VERSION;
+  if (typeof passed === "string" && VERSION_RE.test(passed)) return passed;
   try {
     const raw = JSON.parse(readFileSync(join(binDir, "..", "package.json"), "utf-8"));
     if (

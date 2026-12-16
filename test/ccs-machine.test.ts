@@ -174,6 +174,10 @@ function envFor(box: Box, opts: RunOptions = {}): NodeJS.ProcessEnv {
   for (const k of ["CCS_CMD", "CCR_CMD", "CCS_UI", "CCS_NO_UPDATE_CHECK", "CCS_UPDATE_REGISTRY", "CCS_DOCTOR_TIMEOUT"]) {
     delete env[k];
   }
+  // bin/ccs sets this for the modules it starts (the version it decided). A
+  // suite run from inside a session ccs opened would otherwise hand every ccs
+  // here that version, and product_version would not be this layout's own.
+  delete env.CCS_PRODUCT_VERSION;
   // The language: English from a fixed locale unless a test sets it, so the
   // shell's own locale or CCS_LANG cannot change an answer.
   for (const k of ["CCS_LANG", "CCS_LANG_RESOLVED", "LC_ALL", "LC_MESSAGES"]) delete env[k];
@@ -1328,6 +1332,80 @@ describe("ccs: the six command words", () => {
       // product_version is what --version prints.
       const a = doctor(box).a;
       assert.equal(`ccs v${a.product_version}\n`, version.stdout);
+    } finally {
+      await box.cleanup();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// product_version on a copy install (ccs-install-info)
+// ---------------------------------------------------------------------------
+//
+// bin/ccs decides the version once and hands it to the modules, so every
+// answer says the same thing as `ccs --version`. 1.3: product_version is the
+// product's own version.
+
+describe("the version a copy install answers with", () => {
+  /** The record install.sh leaves beside the copied scripts. */
+  async function recordInstall(bin: string, text: string): Promise<void> {
+    await writeFile(join(dirname(bin), "ccs-install-info"), text);
+  }
+
+  test("with a record: --version, doctor --json and list --json agree on it", async () => {
+    const box = await makeBox();
+    try {
+      await config(box, ONE, ["proj/one"]);
+      const bin = await copyLayout(join(box.root, "copy"));
+      await recordInstall(bin, "format=1\nversion=9.9.9\n");
+      const version = run(box, ["--version"], { bin });
+      assert.equal(version.code, 0, version.stderr);
+      assert.equal(version.stdout, "ccs v9.9.9\n");
+      assert.equal(doctor(box, { bin }).a.product_version, "9.9.9");
+      assert.equal(list(box, ["--json"], { bin }).a.product_version, "9.9.9");
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("without a record: --version, doctor --json and list --json all say 0.0.0-dev", async () => {
+    const box = await makeBox();
+    try {
+      await config(box, ONE, ["proj/one"]);
+      const bin = await copyLayout(join(box.root, "copy"));
+      const version = run(box, ["--version"], { bin });
+      assert.equal(version.stdout, "ccs v0.0.0-dev\n");
+      assert.equal(doctor(box, { bin }).a.product_version, "0.0.0-dev");
+      assert.equal(list(box, ["--json"], { bin }).a.product_version, "0.0.0-dev");
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("another package's package.json beside the scripts does not reach the answer", async () => {
+    const box = await makeBox();
+    try {
+      await config(box, ONE, ["proj/one"]);
+      const manifest = JSON.stringify({ name: "someone-else", version: "5.5.5" }, null, 2) + "\n";
+      const bin = await copyLayout(join(box.root, "copy"), { manifest });
+      await recordInstall(bin, "format=1\nversion=9.9.9\n");
+      assert.equal(run(box, ["--version"], { bin }).stdout, "ccs v9.9.9\n");
+      assert.equal(doctor(box, { bin }).a.product_version, "9.9.9");
+      assert.equal(list(box, ["--json"], { bin }).a.product_version, "9.9.9");
+    } finally {
+      await box.cleanup();
+    }
+  });
+
+  test("a record ccs does not read leaves every answer at 0.0.0-dev", async () => {
+    const box = await makeBox();
+    try {
+      await config(box, ONE, ["proj/one"]);
+      const bin = await copyLayout(join(box.root, "copy"));
+      await recordInstall(bin, "format=2\nversion=9.9.9\n");
+      assert.equal(run(box, ["--version"], { bin }).stdout, "ccs v0.0.0-dev\n");
+      assert.equal(doctor(box, { bin }).a.product_version, "0.0.0-dev");
+      assert.equal(list(box, ["--json"], { bin }).a.product_version, "0.0.0-dev");
     } finally {
       await box.cleanup();
     }

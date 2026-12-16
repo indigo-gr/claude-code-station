@@ -69,6 +69,9 @@ fi
 # ── Copy scripts ────────────────────────────────────────────────────────────
 mkdir -p "$INSTALL_DIR"
 echo "Installing to ${INSTALL_DIR}/ ..."
+# Drop an earlier install's record first: a half-finished install must not
+# leave the previous version's number behind (see "Record what was installed").
+rm -f "$INSTALL_DIR/ccs-install-info"
 cp -p "$REPO_BIN/ccs" "$INSTALL_DIR/"
 # ccs-lang-*.txt: the string tables (bin/ccs and the modules read them).
 for f in "$REPO_BIN"/ccs-*.ts "$REPO_BIN"/ccs-*.sh "$REPO_BIN"/ccs-lang-*.txt; do
@@ -76,6 +79,44 @@ for f in "$REPO_BIN"/ccs-*.ts "$REPO_BIN"/ccs-*.sh "$REPO_BIN"/ccs-lang-*.txt; d
 done
 chmod +x "$INSTALL_DIR/ccs"
 [[ -e "$INSTALL_DIR/ccs-delete.sh" ]] && chmod +x "$INSTALL_DIR/ccs-delete.sh"
+
+# ── Record what was installed (read by ccs) ─────────────────────────────────
+# The copies carry no package.json, so ccs would run as 0.0.0-dev and never
+# offer an update. This file gives it the version that was copied and the
+# checkout to pull from: `key=value` lines ccs reads with bash alone. ccs only
+# reads it; install.sh is the only writer. Written after the copies, through a
+# temporary file, so a run that stops halfway leaves no half-written record and
+# the file is never older than the ccs beside it (ccs checks that).
+CCS_PACKAGE='@indigo-gr/claude-code-station'
+REPO_VERSION=""
+read_repo_version() {
+  local file="${REPO_ROOT}/package.json" json=""
+  local name_re='"name"[[:space:]]*:[[:space:]]*"([^"]*)"'
+  local version_re='"version"[[:space:]]*:[[:space:]]*"([0-9A-Za-z.+-]{1,32})"'
+  [[ -f "$file" && -r "$file" ]] || return 0
+  json=$(<"$file") || return 0
+  [[ "$json" =~ $name_re ]] || return 0
+  [[ "${BASH_REMATCH[1]}" == "$CCS_PACKAGE" ]] || return 0
+  [[ "$json" =~ $version_re ]] || return 0
+  REPO_VERSION="${BASH_REMATCH[1]}"
+}
+read_repo_version 2>/dev/null || true
+if [[ -n "$REPO_VERSION" ]]; then
+  # The checkout as a real path (ccs prints it in the upgrade command); left
+  # out when it is unusable, and then ccs shows the version with no notice.
+  REPO_REAL="$(cd -P "$REPO_ROOT" && pwd)"
+  INFO_TMP="$(mktemp "${INSTALL_DIR}/.ccs-install-info.XXXXXX")"
+  {
+    echo "format=1"
+    echo "version=${REPO_VERSION}"
+    if [[ "$REPO_REAL" == /* && ${#REPO_REAL} -le 1024 && ! "$REPO_REAL" =~ [[:cntrl:]] ]]; then
+      echo "source=${REPO_REAL}"
+    fi
+  } > "$INFO_TMP"
+  chmod 0644 "$INFO_TMP"
+  mv -f "$INFO_TMP" "$INSTALL_DIR/ccs-install-info"
+  echo "Recorded version ${REPO_VERSION} (from ${REPO_REAL}) for ccs --version and the update notice."
+fi
 
 # find, not `ls | grep` (shellcheck SC2010): ls output is for humans and
 # breaks on unusual filenames; -maxdepth 1 keeps it to the install dir itself.

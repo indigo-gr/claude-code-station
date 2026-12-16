@@ -161,6 +161,14 @@ npm install
 
 `install.sh --with-deps` runs `npm install` for you as well. To resolve the runtime dependencies, `install.sh` symlinks the checkout's `node_modules` into the install folder, so keep the checkout. Node runs the copied `.ts` files directly (24.12.0 or newer); no `tsx` is needed.
 
+`install.sh` also records the version it copied, and the checkout it copied from, in `~/.claude/scripts/ccs-install-info`, so `ccs --version` shows that version and the update check can tell you when a newer one is out ([Update check](#update-check)). To upgrade:
+
+```bash
+cd <your checkout> && git pull && npm install && ./install.sh
+```
+
+Move or delete the checkout and ccs still shows its version, but gives no update notice (there is nothing to pull).
+
 #### Manual install
 
 ```bash
@@ -171,6 +179,8 @@ chmod +x ~/.claude/scripts/ccs ~/.claude/scripts/ccs-delete.sh
 # Add to ~/.zshrc or ~/.bashrc
 export PATH="$PATH:$HOME/.claude/scripts"
 ```
+
+Copied by hand like this, ccs has no version to show (`0.0.0-dev`) and gives no update notice; `install.sh` is what records one.
 
 ---
 
@@ -486,12 +496,12 @@ Schema details: [`docs/design/sqlite-schema.md`](docs/design/sqlite-schema.md).
 
 ccs tells you when npm has a newer version: the list's frame says so, and the upgrade command is printed after the picker closes.
 
-- **The command matches how you installed** — `npm install -g @indigo-gr/claude-code-station` for an npm install (also for one from `github:…`, which the npm package replaces), or `cd <your clone> && git pull && npm install` when you run `bin/ccs` from a clone.
+- **The command matches how you installed** — `npm install -g @indigo-gr/claude-code-station` for an npm install (also for one from `github:…`, which the npm package replaces), `cd <your clone> && git pull && npm install` when you run `bin/ccs` from a clone, or `cd <your checkout> && git pull && npm install && ./install.sh` for a [copy install](#copy-install-checkout).
 - **Node first, when needed** — when the newer version needs a newer Node than yours (its `engines.node`), the notice says which Node it needs and to upgrade Node before ccs; the frame adds "upgrade Node first" on a wide enough terminal.
 
 - **What is sent, and where** — at most once a day (an hour after a failed attempt), one HTTPS `GET https://registry.npmjs.org/-/package/%40indigo-gr%2Fclaude-code-station/dist-tags` and, when that names a release, one more for that release's public manifest (`GET https://registry.npmjs.org/%40indigo-gr%2Fclaude-code-station/<latest>`, to read the Node it needs). They carry no ccs version, repo, session or machine details (the version in the second URL is npm's own latest); the registry sees only the requests themselves, your IP address and Node's default User-Agent.
 - **Never in the way** — the check runs in the background with a 3-second limit and its answer is used on the next launch; startup only reads `~/.cache/ccs/update-check` (or `$XDG_CACHE_HOME/ccs/update-check`). Offline, or when the answer is unusable, ccs behaves as before. HTTP proxy settings are not used, so behind a proxy the check simply fails quietly.
-- **When there is no notice** — when you are on the latest version or newer, when npm's latest is a prerelease, and when your own version is a prerelease or a copy install (`0.0.0-dev`). A failed check shows no notice of its own, but a version found by an earlier check is still reported.
+- **When there is no notice** — when you are on the latest version or newer, when npm's latest is a prerelease, when your own version is a prerelease or a manual copy (`0.0.0-dev`), and when a copy install's checkout has been moved or deleted (there is no command to give). A failed check shows no notice of its own, but a version found by an earlier check is still reported.
 - **Turn it off** — set `CCS_NO_UPDATE_CHECK=1` (any non-empty value), or put `update_check: false` under `defaults:` in `repos.yml` (`ccs config set defaults.update_check false`): no request, and the cache is not read. The variable wins over the file (`update_check: true` does not turn a set variable back on). Useful when another tool manages ccs's updates.
 - **Another registry** — `CCS_UPDATE_REGISTRY=https://registry.example.com` asks that server instead.
 

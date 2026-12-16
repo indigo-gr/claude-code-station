@@ -40,30 +40,90 @@ read_package_version() {
 }
 read_package_version 2>/dev/null || true
 
+# A copy install (install.sh) has no package.json, so the read above leaves
+# 0.0.0-dev. install.sh records what it copied in `ccs-install-info` beside
+# these scripts (`key=value` lines, read with bash alone): the version, and
+# the checkout it was copied from. ccs only ever reads that file.
+# A hand-made copy (the README's `cp bin/ccs …`) has no such file and stays
+# 0.0.0-dev, as before.
+CCS_INSTALL_SOURCE=""      # the checkout install.sh copied from, when usable
+CCS_FROM_INSTALL_INFO=0
+read_install_info() {
+  local file="${SCRIPT_DIR}/ccs-install-info"
+  local line key value n=0 fmt="" ver="" src=""
+  # A plain readable file only: not a symlink, not a directory.
+  [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 0
+  # Older than ccs itself = left over from an earlier install (install.sh
+  # copies ccs with its checkout's timestamp, then writes this file).
+  [[ ! "$SOURCE" -nt "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    (( ++n <= 8 )) || break     # the first 8 lines, nothing after them
+    line=${line%$'\r'}
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}" value="${line#*=}"
+    case "$key" in
+      format)  [[ -n "$fmt" ]] || fmt="$value" ;;
+      version) [[ -n "$ver" ]] || ver="$value" ;;
+      source)  [[ -n "$src" ]] || src="$value" ;;
+    esac
+  done < "$file"
+  # Only the shape this ccs knows; a later install.sh raises the number.
+  [[ "$fmt" == "1" ]] || return 0
+  [[ "$ver" =~ ^[0-9A-Za-z.+-]{1,32}$ ]] || return 0
+  VERSION="$ver"
+  CCS_FROM_INSTALL_INFO=1
+  # The checkout is only good for an upgrade command while it is still there
+  # with install.sh in it; a path with control characters, a relative one or
+  # an absurdly long one is not used at all.
+  [[ "$src" == /* && ${#src} -le 1024 ]] || return 0
+  [[ ! "$src" =~ [[:cntrl:]] ]] || return 0
+  [[ -f "${src}/install.sh" ]] || return 0
+  CCS_INSTALL_SOURCE="$src"
+}
+if [[ "$VERSION" == "0.0.0-dev" ]]; then
+  read_install_info 2>/dev/null || true
+fi
+
+# A folder as it is pasted into a shell: ~ for HOME, quoted in full when it
+# holds anything but plain characters (no ~ then, which a quote would make
+# literal). Both sides as real paths: a HOME that is (or passes through) a
+# symlink would otherwise never match and lose its ~.
+show_dir() { # show_dir PATH
+  local dir="$1" shown home_real
+  home_real="$(cd -P "$HOME" 2>/dev/null && pwd)" || home_real="$HOME"
+  case "$dir" in
+    "$home_real"/*) shown="~${dir#"$home_real"}" ;;
+    *) shown="$dir" ;;
+  esac
+  [[ "$shown" =~ ^[~A-Za-z0-9._/+-]+$ ]] || shown=$(printf '%q' "$dir")
+  printf '%s' "$shown"
+}
+
 # How to get a newer version, matching how this ccs was installed: npm (the
 # package under node_modules, also `npm install -g github:…`, which the npm
-# package replaces) or a clone run in place (its own package.json,
-# not under node_modules). A copy install (install.sh) has no version and
-# gets no notice, so it needs no command here.
+# package replaces), a clone run in place (its own package.json, not under
+# node_modules), or a copy install (install.sh, from the checkout it recorded).
+# Empty = there is no command to give, and no notice is shown: a copy install
+# whose checkout has been moved or deleted.
+# The dependencies can change between versions, so npm install follows.
 CCS_INSTALL_CMD="npm install -g ${CCS_PACKAGE}"
-if [[ "$SCRIPT_DIR" != */node_modules/* && -f "${SCRIPT_DIR}/../package.json" ]]; then
-  CCS_CLONE_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
-  # Both sides as real paths: a HOME that is (or passes through) a symlink
-  # would otherwise never match the clone's real path and lose its ~.
-  __home_real="$(cd -P "$HOME" 2>/dev/null && pwd)" || __home_real="$HOME"
-  case "$CCS_CLONE_DIR" in
-    "$__home_real"/*) CCS_CLONE_SHOWN="~${CCS_CLONE_DIR#"$__home_real"}" ;;
-    *) CCS_CLONE_SHOWN="$CCS_CLONE_DIR" ;;
-  esac
-  unset __home_real
-  # Pasted into a shell: a path with anything but plain characters is quoted
-  # in full instead (no ~, which a quote would make literal).
-  if [[ ! "$CCS_CLONE_SHOWN" =~ ^[~A-Za-z0-9._/+-]+$ ]]; then
-    CCS_CLONE_SHOWN=$(printf '%q' "$CCS_CLONE_DIR")
+if (( CCS_FROM_INSTALL_INFO )); then
+  # A copy install wins over any package.json beside it: that file belongs to
+  # whoever owns the install folder, not to ccs.
+  if [[ -n "$CCS_INSTALL_SOURCE" ]]; then
+    CCS_INSTALL_CMD="cd $(show_dir "$CCS_INSTALL_SOURCE") && git pull && npm install && ./install.sh"
+  else
+    CCS_INSTALL_CMD=""
   fi
-  # The dependencies can change between versions, so npm install follows.
-  CCS_INSTALL_CMD="cd ${CCS_CLONE_SHOWN} && git pull && npm install"
+elif [[ "$SCRIPT_DIR" != */node_modules/* && -f "${SCRIPT_DIR}/../package.json" ]]; then
+  CCS_CLONE_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+  CCS_INSTALL_CMD="cd $(show_dir "$CCS_CLONE_DIR") && git pull && npm install"
 fi
+
+# The modules print the same version in their JSON (machine-interface.md 1.3).
+# Deciding it twice would mean two readings of the same file, so bin/ccs — the
+# only way a module is started — passes on what it decided.
+export CCS_PRODUCT_VERSION="$VERSION"
 
 # How the modules run. A release ships them built (ccs-*.js, made by
 # release/build.sh), and Node runs those anywhere. A checkout or a copy install
@@ -542,6 +602,14 @@ command_is_safe() {
 run_launch_command() {
   local kind=$1 key=$2 cmd=$3
   shift 3
+  # The version ccs decided is for ccs's own modules, and it is passed to them
+  # in the environment: the launched command must not carry it on. Anything
+  # run inside that session — a module of another ccs, or ccs itself — reads
+  # its own layout instead of answering with this ccs's version. Every way to
+  # the launch command comes through here (the list's pick and `ccs open
+  # --here`; `--new-window` runs `ccs open --here` again from its own file),
+  # and the language switch starts a new ccs that decides the value afresh.
+  unset CCS_PRODUCT_VERSION
   set -f
   # shellcheck disable=SC2086
   if [[ "$kind" == resume ]]; then
@@ -1214,6 +1282,9 @@ check_for_update() {
   [[ "$UPDATE_CHECK_CFG" != "off" ]] || return 0
   local plain='^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$'
   [[ "$VERSION" =~ $plain ]] || return 0
+  # Nothing to tell someone who has no way to act on it: a copy install whose
+  # checkout is gone (there is no upgrade command to print).
+  [[ -n "$CCS_INSTALL_CMD" ]] || return 0
 
   local cache="${XDG_CACHE_HOME:-$HOME/.cache}/ccs/update-check"
   local key value latest="" checked=0 node_floor="" node_now=""

@@ -1,0 +1,67 @@
+# Publish to npm from the public repo with trusted publishing (OIDC). Provenance is attached by npm.
+# The source lives in the working repo under release/ and release.sh copies it into
+# the public repo as .github/workflows/publish.yml, so it is part of every release tag.
+name: publish
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+# Nothing by default; the job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The environment holds the required reviewer; the job waits here until approved
+    # (GitHub records who approved it and when).
+    # npm's trusted publisher is bound to this repo, this file name and this environment.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.15.0"
+          registry-url: "https://registry.npmjs.org"
+          # No cache in a job that publishes.
+          package-manager-cache: false
+
+      - name: Check the tag, the version and npm
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ver=$(node -p 'require("./package.json").version')
+          name=$(node -p 'require("./package.json").name')
+          [ "v$ver" = "$TAG" ] || { echo "::error::tag $TAG does not match package.json $ver"; exit 1; }
+          [ "$name" = "@indigo-gr/claude-code-station" ] || { echo "::error::unexpected package name $name"; exit 1; }
+          # Trusted publishing needs npm 11.5.1 or later. Do not install another npm here.
+          npm_ver=$(npm --version)
+          node -e '
+            const [a, b] = [process.argv[1], "11.5.1"].map(v => v.split(".").map(Number));
+            for (let i = 0; i < 3; i++) { if (a[i] !== b[i]) process.exit(a[i] > b[i] ? 0 : 1); }
+          ' "$npm_ver" || { echo "::error::npm $npm_ver is older than 11.5.1"; exit 1; }
+          # The package runs on bin/*.js, which the release script builds into the public repo.
+          [ -f bin/ccs-utils.js ] || { echo "::error::bin/*.js is missing"; exit 1; }
+          # Not already on the registry (a rerun must not try to publish twice).
+          if npm view "$name@$ver" version >/dev/null 2>&1; then
+            echo "::error::$name@$ver is already published"; exit 1
+          fi
+
+      - name: Show what will be packed
+        run: npm pack --dry-run --ignore-scripts
+
+      - name: Publish
+        run: npm publish --ignore-scripts --access public
