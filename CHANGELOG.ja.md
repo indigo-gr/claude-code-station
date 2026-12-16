@@ -5,6 +5,11 @@
 このプロジェクトの目立つ変更は、すべてこのファイルに書く。
 形は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) にならい、バージョンの付け方は [Semantic Versioning](https://semver.org/lang/ja/spec/v2.0.0.html) に従う。
 
+## [0.8.1] — 2026-12-16
+
+### 修正
+- **0.8.0 の変更が、このバージョンから npm に入った。** 0.8.0 は GitHub にだけ出た。npm に公開する workflow が動かなかったためで、npm は 0.7.2 の次が 0.8.1 になる。0.8.0 の節に書いた provenance が付く最初のバージョンも 0.8.1。この workflow は、リリースの tag の上で手でも起動できるようにした。`ccs` の動きは 0.8.0 と同じ。
+
 ## [0.8.0] — 2026-12-16
 
 ### 追加

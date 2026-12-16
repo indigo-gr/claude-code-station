@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] — 2026-12-16
+
+### Fixed
+- **What 0.8.0 brought is on npm from this version.** 0.8.0 was released on GitHub only: the workflow that publishes to npm did not start, so npm went from 0.7.2 to 0.8.1, and 0.8.1 is the first version with the provenance statement described under 0.8.0. The workflow can now also be started by hand on a release tag. `ccs` itself is the same as 0.8.0.
+
 ## [0.8.0] — 2026-12-16
 
 ### Added

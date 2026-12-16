@@ -6,6 +6,9 @@ name: publish
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  # For a tag whose push did not start a run: gh workflow run publish --ref vX.Y.Z
+  # Started on anything but a release tag, the check below and the environment both stop it.
+  workflow_dispatch:
 
 # Nothing by default; the job asks for what it needs.
 permissions: {}
@@ -41,10 +44,12 @@ jobs:
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
           ver=$(node -p 'require("./package.json").version')
           name=$(node -p 'require("./package.json").name')
+          [ "$REF_TYPE" = tag ] || { echo "::error::not a tag: $TAG"; exit 1; }
           [ "v$ver" = "$TAG" ] || { echo "::error::tag $TAG does not match package.json $ver"; exit 1; }
           [ "$name" = "@indigo-gr/claude-code-station" ] || { echo "::error::unexpected package name $name"; exit 1; }
           # Trusted publishing needs npm 11.5.1 or later. Do not install another npm here.
